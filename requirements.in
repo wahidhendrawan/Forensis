@@ -17,6 +17,6 @@ celery>=5.7.0
 redis>=8.2.0
 yara-python>=4.5.4
 psycopg[binary]>=3.3.9
-gunicorn>=26.0.0
+gunicorn>=27.0.1
 alembic>=1.18.5
 defusedxml>=0.7.1
