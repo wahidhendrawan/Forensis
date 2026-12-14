@@ -75,7 +75,7 @@ psycopg==3.3.9
     # via -r requirements.in
 psycopg-binary==3.3.9
     # via psycopg
-pyotp==2.12.2
+pyotp==2.12.4
     # via -r requirements.in
 python-dateutil==2.9.0.post0
     # via celery
