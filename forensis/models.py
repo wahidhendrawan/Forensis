@@ -14,6 +14,7 @@ ROLE_ALIASES = {
     "tenant_admin": "admin",
 }
 VALID_STANDARD_ROLES = {"viewer", "editor", "admin", "super_admin"}
+FINDING_STATUSES = ("open", "triaged", "in_progress", "resolved", "accepted", "false_positive")
 
 JOB_STATES = {"queued", "running", "succeeded", "failed", "partial"}
 JOB_STAGES = {
@@ -274,6 +275,16 @@ class Finding(JsonTextMixin, db.Model):
     event_ref = db.Column(db.String(255), nullable=True)
     raw_json = db.Column(db.Text, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    # Triage lifecycle (security-findings v0.1 status vocabulary). Findings start
+    # in ``open``; status, assignee, remediation and triage notes are updated
+    # through the triage API and recorded in the audit log.
+    status = db.Column(db.String(32), nullable=False, default="open", server_default="open", index=True)
+    assignee = db.Column(db.String(255), nullable=True, index=True)
+    remediation = db.Column(db.Text, nullable=True)
+    triage_note = db.Column(db.Text, nullable=True)
+    triaged_at = db.Column(db.DateTime, nullable=True)
+    triaged_by = db.Column(db.String(150), nullable=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
     case = db.relationship("Case", backref="findings")
     job = db.relationship("AnalysisJob", backref="findings")
