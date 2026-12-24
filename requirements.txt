@@ -71,11 +71,11 @@ pillow==13.0.0
     # via -r requirements.in
 prompt-toolkit==3.0.53
     # via click-repl
-psycopg==3.3.9
+psycopg==3.3.10
     # via -r requirements.in
-psycopg-binary==3.3.9
+psycopg-binary==3.3.10
     # via psycopg
-pyotp==2.12.2
+pyotp==2.12.5
     # via -r requirements.in
 python-dateutil==2.9.0.post0
     # via celery
@@ -83,11 +83,11 @@ python-dotenv==1.2.4
     # via -r requirements.in
 python-magic==0.4.27
     # via -r requirements.in
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via -r requirements.in
-qrcode==8.2
+qrcode==8.3.1
     # via -r requirements.in
-redis==8.2.0
+redis==8.2.1
     # via -r requirements.in
 requests==2.34.2
     # via -r requirements.in
@@ -104,7 +104,7 @@ typing-extensions==4.16.0
     #   sqlalchemy
 tzlocal==5.4.5
     # via celery
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   -r requirements.in
     #   requests
