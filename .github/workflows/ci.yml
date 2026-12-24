@@ -43,8 +43,10 @@ jobs:
           python -m py_compile forensis/analyzers/threat_intel.py
           python -m py_compile forensis/services/job_service.py
           python -m py_compile forensis/services/rule_service.py
+          python -m py_compile forensis/services/case_investigation_service.py
           python -m py_compile scripts/migrate_sqlite_to_postgres.py
           python -m py_compile scripts/check_migration_drift.py
+          python -m py_compile scripts/export_case.py
 
       - name: Alembic migration drift check
         run: |

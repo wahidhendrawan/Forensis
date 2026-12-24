@@ -1147,6 +1147,43 @@ def _resolve_tenant_id(user_id, tenant_id=None):
             return user.tenant_id
     return "default"
 
+
+def _selectable_cases(limit: int = 100):
+    """Cases the current user may attach a new analysis to."""
+    query = Case.query
+    if not current_user.has_role("super_admin"):
+        query = query.filter(Case.tenant_id == current_user.tenant_id)
+        if not current_user.has_role("admin"):
+            query = query.filter(Case.owner_user_id == current_user.id)
+    return query.order_by(Case.updated_at.desc(), Case.id.desc()).limit(limit).all()
+
+
+def _resolve_case_for_analysis(analysis_type: str, filename: str, tenant_id: str):
+    """Use the requested case when it is accessible, otherwise auto-create one.
+
+    Returning an error instead of silently creating a new case keeps an
+    explicit ``case_id`` from being ignored when it is misspelled or belongs to
+    another tenant.
+    """
+    raw_case_id = (request.form.get("case_id") or request.args.get("case_id") or "").strip()
+    if not raw_case_id:
+        return get_or_create_active_case(current_user.id, analysis_type, filename, tenant_id=tenant_id), None
+    if not raw_case_id.isdigit():
+        return None, "Selected case is invalid; analysis was not started."
+    case = db.session.get(Case, int(raw_case_id))
+    allowed = bool(
+        case
+        and case.tenant_id == tenant_id
+        and (
+            current_user.has_role("admin", "super_admin")
+            or case.owner_user_id == current_user.id
+        )
+    )
+    if not allowed:
+        return None, "Selected case was not found or is not accessible; analysis was not started."
+    return case, None
+
+
 @celery.task(name="app.process_logs_task")
 def process_logs_task(log_text, log_type, filename, user_id, job_id=None, tenant_id=None):
     tenant_id = _resolve_tenant_id(user_id, tenant_id)
@@ -1651,7 +1688,12 @@ def log_analyzer():
         if not log_text:
             flash("Provide log data.", "warning")
             return _safe_redirect(request.url, "log_analyzer")
-        case = get_or_create_active_case(current_user.id, "logs", filename or "pasted_logs.txt", tenant_id=current_user.tenant_id)
+        case, case_error = _resolve_case_for_analysis(
+            "logs", filename or "pasted_logs.txt", current_user.tenant_id
+        )
+        if case_error:
+            flash(case_error, "danger")
+            return _safe_redirect(request.url, "log_analyzer")
         artifact = register_artifact(
             case_id=case.id,
             uploaded_by_user_id=current_user.id,
@@ -1676,7 +1718,12 @@ def log_analyzer():
         task = process_logs_task.apply_async(args=(log_text, log_type, filename, current_user.id, job.id, current_user.tenant_id), queue="logs")
         bind_job_task(job.id, task.id)
         return redirect(url_for('task_status', task_id=task.id))
-    return render_template("log_analyzer.html", results=None)
+    return render_template(
+        "log_analyzer.html",
+        results=None,
+        cases=_selectable_cases(),
+        selected_case_id=(request.args.get("case_id") or "").strip(),
+    )
 
 @app.route("/network-analyzer", methods=["GET", "POST"])
 @login_required
@@ -1701,7 +1748,11 @@ def network_analyzer():
             _safe_unlink(path)
             flash("Invalid PCAP.", "danger")
             return _safe_redirect(request.url, "network_analyzer")
-        case = get_or_create_active_case(current_user.id, "network", filename, tenant_id=current_user.tenant_id)
+        case, case_error = _resolve_case_for_analysis("network", filename, current_user.tenant_id)
+        if case_error:
+            _safe_unlink(path)
+            flash(case_error, "danger")
+            return _safe_redirect(request.url, "network_analyzer")
         artifact = register_artifact(
             case_id=case.id,
             uploaded_by_user_id=current_user.id,
@@ -1723,7 +1774,12 @@ def network_analyzer():
         task = process_network_task.apply_async(args=(path, filename, current_user.id, job.id, current_user.tenant_id), queue="network")
         bind_job_task(job.id, task.id)
         return redirect(url_for('task_status', task_id=task.id))
-    return render_template("network_analyzer.html", results=None)
+    return render_template(
+        "network_analyzer.html",
+        results=None,
+        cases=_selectable_cases(),
+        selected_case_id=(request.args.get("case_id") or "").strip(),
+    )
 
 @app.route("/memory-helper", methods=["GET", "POST"])
 @app.route("/helper", methods=["GET", "POST"])
@@ -1816,7 +1872,11 @@ def memory_triage():
             flash("No data.", "warning")
             return _safe_redirect(request.url, "memory_triage")
 
-        case = get_or_create_active_case(current_user.id, "memory", filename, tenant_id=current_user.tenant_id)
+        case, case_error = _resolve_case_for_analysis("memory", filename, current_user.tenant_id)
+        if case_error:
+            _safe_unlink(path)
+            flash(case_error, "danger")
+            return _safe_redirect(request.url, "memory_triage")
         artifact = register_artifact(
             case_id=case.id,
             uploaded_by_user_id=current_user.id,
@@ -1842,6 +1902,8 @@ def memory_triage():
     return render_template(
         "memory_triage.html",
         parsed_output=parsed_output,
+        cases=_selectable_cases(),
+        selected_case_id=(request.args.get("case_id") or "").strip(),
     )
 
 def _accessible_history_query():

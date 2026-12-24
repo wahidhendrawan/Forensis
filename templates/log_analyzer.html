@@ -24,7 +24,16 @@
                         <option value="splunk">Splunk (JSON/CSV)</option>
                     </select>
                 </div>
-                <div class="col-md-9">
+                <div class="col-md-3">
+                    <label class="form-label">Add to Case (optional)</label>
+                    <select name="case_id" class="form-select">
+                        <option value="">Create a new case automatically</option>
+                        {% for c in cases or [] %}
+                        <option value="{{ c.id }}" {% if selected_case_id and selected_case_id|string == c.id|string %}selected{% endif %}>{{ c.case_key }} — {{ c.title }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="col-md-6">
                     <label class="form-label">Upload Log File</label>
                     <input type="file" name="log_file" class="form-control" accept=".log,.txt,.csv,.json">
                 </div>
