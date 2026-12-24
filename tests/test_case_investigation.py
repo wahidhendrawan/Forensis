@@ -746,6 +746,10 @@ class TestCaseTimeline:
             response = analyst_client.get(base + query)
             assert response.status_code == 400, query
             assert response.get_json()["error"] == "invalid_filter"
+            # The raw filter value must not be echoed back in the error response.
+            assert "not-a-date" not in response.get_data(as_text=True)
+            assert "2026-13-40" not in response.get_data(as_text=True)
+            assert "sideways" not in response.get_data(as_text=True)
 
         response = analyst_client.get(
             base + "?since=2026-12-24T10:00:00Z&until=2026-12-24T09:00:00Z"

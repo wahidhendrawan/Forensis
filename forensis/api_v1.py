@@ -199,8 +199,13 @@ def case_timeline(case_id):
             limit=request.args.get("limit"),
             order=order,
         )
-    except ValueError as exc:
-        return jsonify({"error": "invalid_filter", "detail": str(exc)}), 400
+    except ValueError:
+        return jsonify(
+            {
+                "error": "invalid_filter",
+                "detail": "Invalid timeline filter. Use RFC 3339 timestamps (since/until) and order=asc|desc.",
+            }
+        ), 400
     return jsonify(payload)
 
 
