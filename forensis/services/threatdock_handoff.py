@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -636,7 +637,10 @@ def import_threatdock_handoff(
         db.session.add(case)
         db.session.flush()
 
-        stem = f"handoff-{_safe_component(case_key, f'case-{case.id}', limit=48)}-{input_sha[:12]}"
+        # The stored file name is a random token; the caller-supplied case_key
+        # and payload hash never become part of a filesystem path. Both values
+        # are recorded in the artifact metadata and the SHA-256 column instead.
+        stem = f"handoff-{secrets.token_hex(12)}"
         os.makedirs(resolved_upload_dir, exist_ok=True)
         artifact_path = _unique_path(resolved_upload_dir, stem, "json")
         with open(artifact_path, "wb") as handle:

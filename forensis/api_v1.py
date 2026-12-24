@@ -165,12 +165,26 @@ def _triage_payload_from_request():
     return payload if payload is not None else {}
 
 
+_VQL_ERROR_MESSAGES = {
+    "empty_vql_payload": "VQL payload is empty.",
+    "invalid_vql_payload": "The VQL payload is invalid.",
+    "payload_too_large": "VQL payload exceeds the size limit.",
+    "too_many_rows": "VQL payload contains too many rows.",
+    "too_many_columns": "VQL payload contains too many columns.",
+    "case_not_found": "Case not found.",
+    "forbidden": "Forbidden.",
+}
+
+
 def _error_response(error, default_code="error"):
+    code = error.code if hasattr(error, "code") else default_code
+    # Fixed, code-derived text only: exception messages are never echoed to the
+    # client, so parser internals cannot leak through an error response.
     return (
         jsonify(
             {
-                "error": error.code if hasattr(error, "code") else default_code,
-                "detail": str(error),
+                "error": code,
+                "detail": _VQL_ERROR_MESSAGES.get(code, "The VQL payload could not be ingested."),
                 "details": list(getattr(error, "details", []) or []),
             }
         ),
