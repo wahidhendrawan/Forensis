@@ -35,6 +35,11 @@ from forensis.models import (
     TimelineEvent,
     User,
 )
+from forensis.services.finding_triage_service import (
+    finding_summary as triage_finding_summary,
+    normalize_finding_status,
+    triage_summary,
+)
 
 SCHEMA_VERSION = "0.1"
 TOOL_NAME = "Forensis"
@@ -540,6 +545,8 @@ def _raw_timeline_events(case: Case) -> List[Dict[str, Any]]:
                 "indicator": finding.indicator,
                 "score": finding.score,
                 "event_ref": finding.event_ref,
+                "status": normalize_finding_status(finding.status),
+                "assignee": finding.assignee,
             },
         )
 
@@ -858,6 +865,16 @@ def _generated_at_value(value: Any) -> str:
     return to_rfc3339(dt or _now_utc())
 
 
+def _bundle_text(value: Any, limit: int) -> Optional[str]:
+    """Strip and cap free text for a bundle field without collapsing newlines."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if len(text) > limit:
+        return text[: max(0, limit - 3)].rstrip() + "..."
+    return text
+
+
 def _finding_content(case: Case, finding: Finding) -> Tuple[str, bool, int]:
     payload = {
         "record": "forensis_finding",
@@ -872,6 +889,13 @@ def _finding_content(case: Case, finding: Finding) -> Tuple[str, bool, int]:
             "description": finding.description,
             "score": finding.score,
             "event_ref": finding.event_ref,
+            "status": normalize_finding_status(finding.status),
+            "assignee": finding.assignee,
+            "remediation": finding.remediation,
+            "triage_note": finding.triage_note,
+            "triaged_at": to_rfc3339(finding.triaged_at),
+            "triaged_by": finding.triaged_by,
+            "updated_at": to_rfc3339(finding.updated_at),
             "created_at": to_rfc3339(finding.created_at),
             "raw": finding.get_raw(),
         },
@@ -1101,13 +1125,14 @@ def build_security_findings_bundle(
         if artifact is not None:
             evidence_ids.append(artifact_evidence(artifact))
 
+        triage_status = normalize_finding_status(finding.status)
         record: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "id": finding_id,
             "source": _source(),
             "title": title,
             "severity": severity,
-            "status": "open",
+            "status": triage_status,
             "category": category,
             "created_at": created_at,
             "asset": asset,
@@ -1129,6 +1154,28 @@ def build_security_findings_bundle(
         description = _clean_text(finding.description, MAX_DESCRIPTION_LENGTH)
         if description and description != title:
             record["description"] = description
+        remediation = _bundle_text(finding.remediation, 8192)
+        if remediation:
+            record["remediation"] = remediation
+        if finding.assignee:
+            record["attributes"]["assignee"] = str(finding.assignee)[:255]
+        if finding.triage_note:
+            record["attributes"]["triage_note"] = str(finding.triage_note)[:2000]
+        if finding.triaged_by:
+            record["attributes"]["triaged_by"] = str(finding.triaged_by)[:150]
+        if finding.triaged_at:
+            record["attributes"]["triaged_at"] = to_rfc3339(finding.triaged_at)
+        triage_touched = bool(
+            triage_status != "open"
+            or finding.assignee
+            or finding.remediation
+            or finding.triage_note
+            or finding.triaged_at
+        )
+        if triage_touched:
+            updated_at = to_rfc3339(finding.updated_at or finding.triaged_at or finding.created_at)
+            if updated_at:
+                record["updated_at"] = updated_at
         identifiers: Dict[str, Any] = {}
         indicator = _clean_text(finding.indicator, 256)
         if indicator:
@@ -1314,8 +1361,15 @@ def build_security_findings_bundle(
         },
         "mapping": {
             "status": (
-                "Forensis does not track per-finding triage state, so exported "
-                "findings use the initial 'open' status."
+                "Forensis findings export their triage lifecycle status (open, "
+                "triaged, in_progress, resolved, accepted, false_positive). "
+                "Standalone Sigma rule matches have no finding lifecycle row and "
+                "are exported as 'open'."
+            ),
+            "remediation": (
+                "The finding remediation text is exported when an analyst has "
+                "recorded one; assignee, triage note and triage metadata stay in "
+                "attributes."
             ),
             "evidence_content_limit_chars": MAX_EVIDENCE_CONTENT_CHARS,
             "artifact_hash": (
@@ -1401,18 +1455,13 @@ def build_case_detail(case: Case) -> Dict[str, Any]:
         "jobs": [job.as_status() for job in jobs],
         "findings": [
             {
-                "id": finding.id,
-                "title": finding.title,
+                **triage_finding_summary(finding),
                 "severity": normalize_severity(finding.severity),
-                "category": finding.category,
-                "source_type": finding.source_type,
-                "indicator": finding.indicator,
-                "score": finding.score,
-                "created_at": to_rfc3339(finding.created_at),
                 "job_id": finding.analysis_job_id,
             }
             for finding in findings
         ],
+        "finding_triage": triage_summary(findings),
         "rule_matches": [
             {
                 "id": rule_match.id,

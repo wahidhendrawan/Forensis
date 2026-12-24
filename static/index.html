@@ -75,6 +75,9 @@
         <button @click="page='memory-triage'" :class="navClass('memory-triage')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
           💾 Memory Triage
         </button>
+        <button @click="page='ingest'" :class="navClass('ingest')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
+          🛰️ VQL Ingest
+        </button>
         <button @click="page='history'" :class="navClass('history')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
           🕐 History
         </button>
@@ -207,17 +210,134 @@
             </div>
 
             <div v-if="caseTab==='findings'" class="space-y-2">
+              <div v-if="selectedCase.finding_triage" class="p-3 bg-gray-900/40 border border-gray-800 rounded-lg text-xs text-gray-400 flex flex-wrap gap-x-4 gap-y-1">
+                <span>Total: <span class="text-gray-200">{{ selectedCase.finding_triage.total }}</span></span>
+                <span v-for="(count, status) in selectedCase.finding_triage.by_status" :key="status">
+                  {{ status }}: <span class="text-gray-200">{{ count }}</span>
+                </span>
+                <span>assigned: <span class="text-gray-200">{{ selectedCase.finding_triage.assigned }}</span></span>
+                <span>remediation: <span class="text-gray-200">{{ selectedCase.finding_triage.with_remediation }}</span></span>
+              </div>
+              <div v-if="triageError" class="p-2 bg-red-900/40 border border-red-800 rounded-lg text-red-300 text-xs">{{ triageError }}</div>
               <div v-for="f in selectedCase.findings" :key="f.id" class="p-3 bg-gray-900/40 border border-gray-800 rounded-lg text-sm">
                 <div class="flex justify-between gap-2">
                   <span class="font-medium">{{ f.title }}</span>
-                  <span class="text-xs text-gray-400">{{ f.severity }}</span>
+                  <div class="flex items-center gap-2 shrink-0">
+                    <span class="text-xs text-gray-400">{{ f.severity }}</span>
+                    <span :class="statusClass(f.status)" class="text-[11px] px-2 py-0.5 rounded border">{{ (f.status || 'open').replace('_', ' ') }}</span>
+                  </div>
                 </div>
                 <p class="text-[11px] text-gray-500 mt-1">{{ f.source_type }} · {{ f.category || 'detection' }} · {{ f.indicator || 'no indicator' }}</p>
+                <p v-if="f.assignee || f.remediation" class="text-[11px] text-gray-500 mt-1">
+                  <span v-if="f.assignee">Assignee: {{ f.assignee }}</span>
+                  <span v-if="f.assignee && f.remediation"> · </span>
+                  <span v-if="f.remediation">Remediation recorded</span>
+                </p>
+                <template v-if="triageDrafts[f.id]">
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-2 mt-3">
+                    <label class="text-[11px] text-gray-500">Status
+                      <select v-model="triageDrafts[f.id].status"
+                        class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
+                        <option v-for="status in findingStatuses" :key="status" :value="status">{{ status.replace('_', ' ') }}</option>
+                      </select>
+                    </label>
+                    <label class="text-[11px] text-gray-500">Assignee
+                      <input v-model="triageDrafts[f.id].assignee" placeholder="username or email"
+                        class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                    </label>
+                  </div>
+                  <label class="block text-[11px] text-gray-500 mt-2">Remediation
+                    <textarea v-model="triageDrafts[f.id].remediation" rows="2" placeholder="Recommended fix or next action"
+                      class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none"></textarea>
+                  </label>
+                  <label class="block text-[11px] text-gray-500 mt-2">Triage note
+                    <input v-model="triageDrafts[f.id].note" placeholder="Why this status?"
+                      class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                  </label>
+                  <div class="flex items-center gap-3 mt-2">
+                    <button @click="saveTriage(f)" :disabled="savingFinding === f.id"
+                      class="text-xs px-3 py-1.5 rounded-lg bg-cyan-900/40 border border-cyan-700/40 text-cyan-300 hover:bg-cyan-900/60 disabled:opacity-50">
+                      {{ savingFinding === f.id ? 'Saving...' : 'Save triage' }}
+                    </button>
+                    <span v-if="f.triaged_by" class="text-[11px] text-gray-600">last triaged by {{ f.triaged_by }}</span>
+                  </div>
+                </template>
               </div>
               <p v-if="!selectedCase.findings.length" class="text-gray-600 text-sm">No findings recorded for this case.</p>
             </div>
           </div>
           <div v-else class="lg:col-span-2 text-gray-600 text-sm">Select a case to view its timeline, evidence and findings.</div>
+        </div>
+      </div>
+
+      <!-- Velociraptor VQL Ingest -->
+      <div v-if="page==='ingest'">
+        <h2 class="text-xl font-bold mb-2">Velociraptor VQL Ingest</h2>
+        <p class="text-gray-500 text-sm mb-6">Import VQL artifact results (JSON, JSONL or CSV) from <code class="text-gray-400">velociraptor query --format json</code>, VQL drilldown exports or the CLI. Payloads are stored as hashed artifacts; suspicious rows become triageable findings.</p>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <form @submit.prevent="submitIngest" class="p-5 bg-gray-900/60 border border-gray-800 rounded-xl space-y-3">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label class="text-xs text-gray-500">Target case
+                <select v-model="ingestForm.case_id"
+                  class="mt-1 w-full p-2.5 bg-gray-800 border border-gray-700 rounded-lg text-sm text-gray-200 focus:border-cyan-500 outline-none">
+                  <option value="">Create a new case</option>
+                  <option v-for="c in cases" :key="c.id" :value="String(c.id)">{{ c.case_key }} — {{ c.title }}</option>
+                </select>
+              </label>
+              <label class="text-xs text-gray-500">Artifact name
+                <input v-model="ingestForm.artifact" placeholder="Windows.System.Processes"
+                  class="mt-1 w-full p-2.5 bg-gray-800 border border-gray-700 rounded-lg text-sm text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              </label>
+              <label class="text-xs text-gray-500">Client / host
+                <input v-model="ingestForm.client" placeholder="WS-042"
+                  class="mt-1 w-full p-2.5 bg-gray-800 border border-gray-700 rounded-lg text-sm text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              </label>
+              <label class="text-xs text-gray-500">New case title (optional)
+                <input v-model="ingestForm.title" placeholder="Velociraptor triage WS-042"
+                  class="mt-1 w-full p-2.5 bg-gray-800 border border-gray-700 rounded-lg text-sm text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              </label>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label class="text-xs text-gray-500">Format
+                <select v-model="ingestForm.format"
+                  class="mt-1 w-full p-2.5 bg-gray-800 border border-gray-700 rounded-lg text-sm text-gray-200 focus:border-cyan-500 outline-none">
+                  <option value="">Auto-detect</option>
+                  <option value="json">JSON</option>
+                  <option value="jsonl">JSONL / NDJSON</option>
+                  <option value="csv">CSV</option>
+                </select>
+              </label>
+              <label class="text-xs text-gray-500">Upload file
+                <input ref="ingestFileInput" type="file" @change="onIngestFile" accept=".json,.jsonl,.ndjson,.csv,application/json,text/csv"
+                  class="mt-1 block w-full p-1.5 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-300">
+              </label>
+            </div>
+            <label class="block text-xs text-gray-500">Or paste VQL output
+              <textarea v-model="ingestForm.content" rows="7" placeholder='{"artifact":"Windows.System.Processes","rows":[...]}  or  [{"Pid": 1}]  or CSV/JSONL'
+                class="mt-1 w-full p-2.5 bg-gray-800 border border-gray-700 rounded-lg text-xs font-mono text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none"></textarea>
+            </label>
+            <button type="submit" :disabled="ingesting"
+              class="w-full p-2.5 bg-gradient-to-r from-cyan-600 to-emerald-600 text-white text-sm font-semibold rounded-lg hover:from-cyan-500 hover:to-emerald-500 disabled:opacity-50 transition">
+              {{ ingesting ? 'Ingesting...' : 'Ingest VQL results' }}
+            </button>
+            <p v-if="ingestError" class="p-2 bg-red-900/40 border border-red-800 rounded-lg text-red-300 text-xs">{{ ingestError }}</p>
+          </form>
+
+          <div class="space-y-4">
+            <div v-if="ingestResult" class="p-5 bg-gray-900/60 border border-emerald-800/60 rounded-xl text-sm">
+              <h3 class="font-semibold text-emerald-300 mb-2">Ingestion complete</h3>
+              <p class="text-xs text-gray-400">{{ ingestResult.case.case_key }} · {{ ingestResult.rows }} rows · {{ ingestResult.findings }} findings · {{ ingestResult.format.toUpperCase() }}</p>
+              <p class="text-xs text-gray-500 mt-1">Artifact {{ ingestResult.artifact.id }} (sha256 {{ ingestResult.artifact.sha256.slice(0, 16) }}…) · job {{ ingestResult.job.id }} {{ ingestResult.job.state }}</p>
+              <p v-if="ingestResult.detections_truncated" class="text-xs text-amber-400 mt-2">Detection cap reached: only the first findings were stored.</p>
+              <button @click="openIngestResult" class="mt-3 text-xs px-3 py-1.5 rounded-lg bg-cyan-900/40 border border-cyan-700/40 text-cyan-300 hover:bg-cyan-900/60">Open case workspace</button>
+            </div>
+            <div class="p-5 bg-gray-900/40 border border-gray-800 rounded-xl text-xs text-gray-500 space-y-2">
+              <h3 class="font-semibold text-gray-300 text-sm">ThreatDock case handoff</h3>
+              <p>ThreatDock delivers <code class="text-gray-400">threatdock.case.handoff</code> envelopes (security-findings v0.1 bundle) to <code class="text-gray-400">POST /api/v1/integrations/threatdock/handoff</code>.</p>
+              <p>Set <code class="text-gray-400">FORENSIS_HANDOFF_TOKEN</code> on the Forensis side and configure the same bearer token as <code class="text-gray-400">FORENSIS_HANDOFF_TOKEN</code> in ThreatDock. Optional: <code class="text-gray-400">FORENSIS_HANDOFF_TENANT_ID</code>, <code class="text-gray-400">FORENSIS_HANDOFF_OWNER</code>.</p>
+              <p>Imported handoffs appear as normal cases with findings that can be triaged and exported.</p>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -259,13 +379,23 @@ createApp({
     const evidence = ref(null);
     const caseTab = ref('timeline');
     const loginForm = reactive({ username: '', password: '', otp: '' });
+    const findingStatuses = ['open', 'triaged', 'in_progress', 'resolved', 'accepted', 'false_positive'];
+    const triageDrafts = ref({});
+    const triageError = ref('');
+    const savingFinding = ref(null);
+    const ingestForm = reactive({ case_id: '', artifact: '', client: '', title: '', format: '', content: '' });
+    const ingestFileInput = ref(null);
+    const ingestResult = ref(null);
+    const ingestError = ref('');
+    const ingesting = ref(false);
 
     async function api(path, opts = {}) {
       const res = await fetch(path, { credentials: 'same-origin', ...opts });
       if (res.status === 401) { user.value = null; throw new Error('Unauthorized'); }
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || res.statusText);
+        const detail = body.details?.length ? body.details.join('; ') : (body.detail || '');
+        throw new Error(detail || body.error || res.statusText);
       }
       return res.json();
     }
@@ -328,11 +458,25 @@ createApp({
       await loadCases();
     }
 
-    async function openCase(id) {
-      caseTab.value = 'timeline';
+    function initTriageDrafts(findings) {
+      const drafts = {};
+      for (const finding of findings || []) {
+        drafts[finding.id] = {
+          status: finding.status || 'open',
+          assignee: finding.assignee || '',
+          remediation: finding.remediation || '',
+          note: finding.triage_note || '',
+        };
+      }
+      triageDrafts.value = drafts;
+    }
+
+    async function openCase(id, keepTab = false) {
+      if (!keepTab) caseTab.value = 'timeline';
       selectedCase.value = null;
       timeline.value = { items: [], total: 0 };
       evidence.value = null;
+      triageError.value = '';
       try {
         const [detail, timelineData, evidenceData] = await Promise.all([
           api('/api/v1/cases/' + id),
@@ -342,9 +486,92 @@ createApp({
         selectedCase.value = detail;
         timeline.value = timelineData;
         evidence.value = evidenceData;
+        initTriageDrafts(detail.findings);
       } catch (e) {
         error.value = e.message || 'Failed to load case';
       }
+    }
+
+    async function saveTriage(finding) {
+      const draft = triageDrafts.value[finding.id];
+      if (!draft) return;
+      savingFinding.value = finding.id;
+      triageError.value = '';
+      try {
+        await api('/api/v1/findings/' + finding.id, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status: draft.status,
+            assignee: draft.assignee,
+            remediation: draft.remediation,
+            note: draft.note,
+          }),
+        });
+        const caseId = selectedCase.value.case.id;
+        await openCase(caseId, true);
+        caseTab.value = 'findings';
+        await loadCases();
+      } catch (e) {
+        triageError.value = e.message || 'Failed to save triage';
+      }
+      savingFinding.value = null;
+    }
+
+    function statusClass(status) {
+      const value = status || 'open';
+      if (value === 'false_positive' || value === 'resolved') return 'bg-emerald-900/30 border-emerald-700/40 text-emerald-300';
+      if (value === 'accepted') return 'bg-gray-800 border-gray-700 text-gray-300';
+      if (value === 'in_progress' || value === 'triaged') return 'bg-amber-900/30 border-amber-700/40 text-amber-300';
+      return 'bg-rose-900/30 border-rose-700/40 text-rose-300';
+    }
+
+    function onIngestFile(event) {
+      ingestFileInput.value = event.target;
+    }
+
+    async function submitIngest() {
+      ingesting.value = true;
+      ingestError.value = '';
+      ingestResult.value = null;
+      const file = ingestFileInput.value?.files?.[0] || null;
+      const optionKeys = ['case_id', 'artifact', 'client', 'title', 'format'];
+      try {
+        let result;
+        if (file) {
+          const form = new FormData();
+          form.append('file', file);
+          for (const key of optionKeys) {
+            if (ingestForm[key]) form.append(key, ingestForm[key]);
+          }
+          result = await api('/api/v1/integrations/velociraptor/ingest', { method: 'POST', body: form });
+        } else {
+          const payload = { content: ingestForm.content };
+          for (const key of optionKeys) {
+            if (ingestForm[key]) payload[key] = ingestForm[key];
+          }
+          result = await api('/api/v1/integrations/velociraptor/ingest', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+        }
+        ingestResult.value = result;
+        ingestForm.content = '';
+        if (ingestFileInput.value) ingestFileInput.value.value = '';
+        await loadCases();
+      } catch (e) {
+        ingestError.value = e.message || 'Ingestion failed';
+      }
+      ingesting.value = false;
+    }
+
+    async function openIngestResult() {
+      const caseId = ingestResult.value?.case?.id;
+      if (!caseId) return;
+      page.value = 'cases';
+      await loadCases();
+      await openCase(caseId);
     }
 
     function navClass(p) {
@@ -368,6 +595,9 @@ createApp({
       user, page, loading, error, mfaRequired, dashboard, history, cases, selectedCase,
       timeline, evidence, caseTab, loginForm, login, logout, loadDashboard, loadHistory,
       loadCases, openCases, openCase, navClass,
+      findingStatuses, triageDrafts, triageError, savingFinding, saveTriage, statusClass,
+      ingestForm, ingestFileInput, ingestResult, ingestError, ingesting,
+      onIngestFile, submitIngest, openIngestResult,
     };
   }
 }).mount('#app');

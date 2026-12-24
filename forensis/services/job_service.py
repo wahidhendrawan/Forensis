@@ -37,10 +37,14 @@ def _clamp_progress(progress: Optional[int]) -> int:
     return value
 
 
-def _build_case_key(prefix: str = "CASE") -> str:
+def build_case_key(prefix: str = "CASE") -> str:
     now = datetime.utcnow().strftime("%Y%m%d")
     suffix = secrets.token_hex(3).upper()
     return f"{prefix}-{now}-{suffix}"
+
+
+def _build_case_key(prefix: str = "CASE") -> str:
+    return build_case_key(prefix)
 
 
 def get_or_create_active_case(user_id: int, analysis_type: str, filename: str = "", tenant_id: Optional[str] = None) -> Case:

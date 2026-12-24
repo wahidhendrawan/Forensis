@@ -136,6 +136,20 @@ These entities are persisted and linked per investigation to support reliable cr
 - Finding/evidence export as a `security-findings` v0.1 bundle (`/api/v1/cases/<id>/export/security-findings`), also available offline through `scripts/export_case.py`.
 - Cases workspace in the SPA for browsing timelines, evidence integrity and findings.
 
+### 11. Finding Triage Lifecycle
+- Per-finding lifecycle status (`open`, `triaged`, `in_progress`, `resolved`, `accepted`, `false_positive`), assignee, remediation text and triage note.
+- `GET /api/v1/findings`, `GET /api/v1/findings/<id>` and `PATCH /api/v1/findings/<id>` (plus `POST .../triage`) with viewer read / editor update roles.
+- Every change is written to the audit log (`finding.triage_updated`) and exposed through `GET /api/v1/findings/<id>/history`.
+- Triage fields flow into the case timeline, case detail and the `security-findings` export (status, remediation, `updated_at`, assignee/triage attributes).
+- Findings tab in the Cases workspace has inline status, assignee, remediation and note controls.
+
+### 12. Velociraptor VQL Ingestion and ThreatDock Handoff
+- Import Velociraptor VQL results as JSON, JSONL/NDJSON or CSV through `POST /api/v1/integrations/velociraptor/ingest` or `scripts/ingest_velociraptor.py`.
+- The file adapter creates/reuses a case, stores the raw payload as a SHA-256-verified artifact, records a completed analysis job, turns suspicious rows into findings and adds a bounded row timeline.
+- Strict validation and limits: UTF-8 only, 5 MiB payload cap, 5,000 rows, 200 columns, bounded field/row storage and clear 400/413 errors (no silent truncation of rows).
+- `POST /api/v1/integrations/threatdock/handoff` receives ThreatDock `threatdock.case.handoff` envelopes (bearer token), validates the `security-findings` v0.1 bundle and imports it as a triageable case with the original envelope stored as evidence.
+- VQL Ingest page in the SPA for uploading/pasting results and choosing an existing or new case.
+
 ## Stack
 - Flask
 - SQLAlchemy (PostgreSQL recommended, SQLite fallback)
@@ -299,6 +313,9 @@ Additional APIs:
 - `/api/search/events`
 - `/api/analytics/overview`
 - `/api/v1/cases`, `/api/v1/cases/<id>`, `/api/v1/cases/<id>/timeline`, `/api/v1/cases/<id>/evidence`, `/api/v1/cases/<id>/export/security-findings`
+- `/api/v1/findings`, `/api/v1/findings/<id>`, `/api/v1/findings/<id>/history`, `PATCH /api/v1/findings/<id>` (triage lifecycle)
+- `POST /api/v1/integrations/velociraptor/ingest` (VQL results import)
+- `POST /api/v1/integrations/threatdock/handoff` (ThreatDock case-handoff receiver, bearer token)
 
 ## Case Investigation and Evidence Export
 
@@ -364,7 +381,7 @@ Sigma rule matches are mapped as follows:
 
 | Forensis record | security-findings mapping |
 | --- | --- |
-| `Finding` | finding; `title`/`description`/`created_at` kept, severity normalized to the five-level scale, category mapped to the shared enum, status `open` |
+| `Finding` | finding; `title`/`description`/`created_at` kept, severity normalized to the five-level scale, category mapped to the shared enum, status from the triage lifecycle (default `open`) |
 | Sigma `RuleMatch` | finding with category `alert` and `identifiers.rule_id` |
 | `RuleMatch` with `finding_id` set | attached to the linked finding as supporting evidence instead of a duplicate finding |
 | Finding / rule match record | evidence `kind: "match"`; the serialized record is `content`, and `hash`/`size_bytes` describe that exact UTF-8 content |
@@ -376,10 +393,14 @@ Finding IDs are deterministic per case (`forensis:finding:<digest>` and
 duplicate detections get a numeric suffix. Detection evidence content is capped
 at 16,384 characters; when truncated, the hash and size describe the stored
 content and `metadata.content_truncated` / `metadata.original_content_chars`
-record what happened. Forensis does not track per-finding triage state, remediation or
-external references, so exported findings are `open` and those optional fields
-are omitted rather than invented. Artifact hashes are the values recorded at
-ingestion; run the evidence endpoint to re-verify stored files.
+record what happened. Triage state is exported as-is: `status` and
+`remediation` are top-level finding fields, `updated_at` is set when a finding
+has been triaged, and `assignee`, `triage_note`, `triaged_by` and `triaged_at`
+live in `attributes`. Untriaged findings stay `open` and omit those optional
+fields rather than inventing values. Standalone Sigma rule matches do not have
+a `Finding` lifecycle row and therefore export as `open`. Artifact hashes are
+the values recorded at ingestion; run the evidence endpoint to re-verify stored
+files.
 
 The same exports are available offline through the CLI, which talks directly to
 the database and does not need a running web server or Celery worker:
@@ -398,10 +419,323 @@ Use `--db-uri` or `FORENSIS_DB_URI` to point at a specific database (default:
 
 Known limits: the timeline endpoint builds a case's events in memory before
 filtering and slicing, so very large cases should use `since`/`until` or the
-CLI; live evidence verification reads each stored artifact in full; finding
-lifecycle fields (status changes, remediation, references) are not modelled in
-Forensis yet; and analyses started without a `case_id` remain in separate
-auto-created per-type cases.
+CLI; live evidence verification reads each stored artifact in full; standalone
+Sigma rule matches have no triage row (see [Finding Triage Lifecycle](#finding-triage-lifecycle));
+and analyses started without a `case_id` remain in separate auto-created
+per-type cases.
+
+## Finding Triage Lifecycle
+
+Findings start in the `open` status and move through the same vocabulary as the
+shared `security-findings` v0.1 format:
+
+| Status | Meaning |
+| --- | --- |
+| `open` | Detection is current and not yet triaged (default) |
+| `triaged` | Reviewed and classified, work not started |
+| `in_progress` | Investigation or remediation is underway |
+| `resolved` | Fixed or otherwise closed as handled |
+| `accepted` | Risk accepted without remediation |
+| `false_positive` | Investigated and dismissed |
+
+Each `Finding` row carries `status`, `assignee`, `remediation`, `triage_note`,
+`triaged_at`, `triaged_by` and `updated_at`, added by migration
+`20261224_0001_finding_triage`. Updates are validated and strict: unknown
+fields, unknown statuses, non-string values and over-long text are rejected
+with `400` instead of being silently ignored. `assignee`, `remediation` and
+`note` accept an empty string or `null` to clear the value; `note` is an alias
+for `triage_note`. Status aliases such as `false positive`, `in-progress` or
+`closed` are normalized for reads and exports.
+
+### Triage API
+
+| Method | Path | Role | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/findings` | viewer | List accessible findings; filters: `case_id`, `status`, `severity`, `assignee`, `source_type`, `q`, `unassigned`, `limit` (1–500), `offset` |
+| `GET` | `/api/v1/findings/<id>` | viewer | Finding detail with raw detection record and triage audit history |
+| `GET` | `/api/v1/findings/<id>/history` | viewer | `finding.triage_updated` audit events, newest first |
+| `PATCH` | `/api/v1/findings/<id>` | editor/admin | Update `status`, `assignee`, `remediation` and/or `note` |
+| `POST` | `/api/v1/findings/<id>/triage` | editor/admin | Same payload as `PATCH` |
+
+Access follows the existing case ownership rules: admins see every finding in
+their tenant, analysts see findings in cases they own (or jobs they submitted),
+super-admins see all tenants, and viewers can read but cannot update. A `PATCH`
+with the same values as the current state returns `changed: false` and writes no
+audit event.
+
+```bash
+curl -X PATCH http://localhost:5000/api/v1/findings/42 \
+  -H "Content-Type: application/json" -b cookies.txt \
+  -d '{"status":"in_progress","assignee":"alice@example.com","remediation":"Isolate host and rotate credentials.","note":"Escalated to IR."}'
+```
+
+Response:
+
+```json
+{
+  "id": 42,
+  "status": "in_progress",
+  "assignee": "alice@example.com",
+  "remediation": "Isolate host and rotate credentials.",
+  "triage_note": "Escalated to IR.",
+  "changed": true,
+  "updated_fields": ["assignee", "remediation", "status", "triage_note"],
+  "triaged_at": "2026-12-24T10:15:00.000000Z",
+  "triaged_by": "analyst",
+  "links": {"self": "...", "history": "...", "case": "..."}
+}
+```
+
+Successful changes write a `finding.triage_updated` audit event with
+`resource_type: "finding"`, `resource_id: <finding id>` and metadata containing
+the case id/key, new status/assignee and a per-field change set (remediation
+and note are recorded as before/after presence, length and a short preview).
+Rejected updates write no audit event and change nothing.
+
+### Triage in the workspace and export
+
+- `GET /api/v1/cases/<id>` returns triage fields on each finding and a
+  `finding_triage` summary (`total`, `by_status`, `assigned`, `unassigned`,
+  `with_remediation`).
+- Timeline `finding.detected` events include the current `status` and
+  `assignee` in `details`.
+- The `security-findings` export maps triage state to `status`, `remediation`,
+  `updated_at` (when triaged) and `attributes.assignee` / `triage_note` /
+  `triaged_by` / `triaged_at`; `summary.by_status` reflects the stored
+  lifecycle.
+- The Cases workspace Findings tab exposes inline status, assignee,
+  remediation and note controls and shows the triage summary.
+
+Limitations: triage is stored on `Finding` rows only. Standalone Sigma
+`RuleMatch` rows are exported as `open` findings and are not triageable until a
+finding row is linked to them; bulk triage and SLA/due-date fields are not
+modelled yet.
+
+## Velociraptor VQL Ingestion
+
+Forensis ingests VQL results through a file adapter rather than a live
+Velociraptor gRPC client. Export results with `velociraptor query --format json`,
+`velociraptor artifacts collect <Artifact> --format json`, or a VQL drilldown
+download, then import the JSON/JSONL/CSV through the API or CLI.
+
+### Accepted input shapes
+
+| Format | Accepted documents |
+| --- | --- |
+| `json` | Row array (`[{"Pid": 1}]`); envelope with `rows` / `items` / `results` / `data` / `records`; columnar `{"columns": [...], "rows": [[...]]}`; multi-artifact `{"artifacts": [{"name": "...", "rows": [...]}]}`; a bare single row object |
+| `jsonl` / `ndjson` | One JSON object per non-empty line |
+| `csv` | Header row plus data rows; short rows are padded with empty strings, wider rows are rejected, header names must be non-empty and unique |
+
+Envelope metadata is understood when present: `artifact` / `artifact_name`
+(plus per-entry `name` for multi-artifact envelopes) and `client` (string or an
+object carrying `hostname`, `client_id`, `fqdn`, `id` or `name`). Explicit
+`artifact` / `client` arguments override the envelope. Format is taken from the
+`format` argument, the filename extension (`.json`, `.jsonl`, `.ndjson`,
+`.csv`), the content type, or auto-detected from the body.
+
+### Limits and validation
+
+| Limit | Value | Behaviour |
+| --- | --- | --- |
+| Payload size | 5 MiB | `413 payload_too_large` |
+| Rows | 5,000 | `413 too_many_rows` |
+| Columns per row | 200 | `413 too_many_columns` |
+| Field length | 1,024 chars | Value truncated with `...`; counter reported as `truncated_fields` |
+| Stored row preview | 4 KiB | Full rows stay in the stored artifact; DB copies (finding `raw_json`, row timeline details) are bounded (`row_truncated: true`) |
+| Findings per import | 500 | First 500 detections stored; `detections_truncated: true` |
+| Row timeline events | 300 | First 300 rows become `velociraptor.vql.row` events; the rest stay in the artifact |
+| Artifact name / client | 128 chars | Truncated with `...` |
+
+Empty payloads, invalid UTF-8, malformed JSON/JSONL/CSV, non-object rows,
+missing column headers and envelope objects without rows are rejected with
+`400` and a machine-readable `error` plus `details`. Validation runs before any
+database or file write, and a failed import removes any artifact file it
+created.
+
+### Detection mapping
+
+Every row is stored in the artifact and (up to the caps above) on the case
+timeline. A row becomes a `Finding` when any of these signals applies:
+
+1. An explicit severity field (`severity`, `Severity`, `level`, `risk`,
+   `risk_level`, `alert_level`, `severity_level`) maps to `medium`, `high` or
+   `critical` (`low`/`info` alone is not a detection).
+2. An explicit truthy flag (`suspicious`, `is_suspicious`, `malicious`,
+   `detected`, `hit`, ...) is present; this yields at least `high`.
+3. Row text matches a documented behavioural indicator: malware/credential
+   tooling (mimikatz, sekurlsa, lsass dump, ransom/vssadmin shadow deletion,
+   Cobalt Strike/beacon/webshell), suspicious command execution (encoded or
+   hidden PowerShell, mshta, regsvr32, rundll32, wscript), persistence
+   (schtasks, new-service, Run keys, startup folder, crontab), defense evasion
+   (Defender/AMSI tampering, `net user /add`, event-log clearing), lateral
+   movement (psexec, wmic /node, winrs, smbexec) and exfiltration (rclone, curl
+   upload).
+
+The highest matching severity wins, the first matching category is used, and
+`raw_json` records the row index, matched rules, explicit severity/flag and the
+artifact SHA-256. Titles prefer explicit title/name/summary/message fields and
+fall back to the matched indicator plus artifact name. These heuristics are
+triage aids, not a replacement for Sigma/YARA or Velociraptor's own artifact
+logic.
+
+### Import result
+
+An import creates (or attaches to) a case and writes:
+
+- `Case`: existing case, or a new `VR-YYYYMMDD-XXXXXX` case with metadata
+  (`source: "velociraptor_ingest"`, artifact/client/format/rows/findings and
+  `last_velociraptor_ingest`);
+- `Artifact`: `artifact_type: "velociraptor_vql"`, the original payload bytes
+  stored under the upload directory with the ingestion SHA-256 and size;
+- `AnalysisJob`: `job_type: "velociraptor"`, state `succeeded`, stage
+  `complete`, progress 100 and a result summary;
+- `Finding` rows (`source_type: "velociraptor"`, status `open`, linked to the
+  job) and `TimelineEvent` rows (`velociraptor.ingest` summary plus bounded
+  `velociraptor.vql.row` events);
+- an audit event `velociraptor.ingest` with counts, SHA-256 and ingest source.
+
+### API
+
+`POST /api/v1/integrations/velociraptor/ingest` requires a logged-in
+editor/admin session and accepts:
+
+- JSON body with `content` (string or JSON value) plus optional `case_id`,
+  `artifact`, `client`, `title`, `format`, `filename`;
+- a raw JSON VQL document (`application/json` body that is not a `content`
+  wrapper), with options in query parameters (`?case_id=7&format=jsonl`) or
+  envelope metadata;
+- `multipart/form-data` with a `file` field (or form `content`) plus the same
+  options as form fields.
+
+```bash
+curl -X POST http://localhost:5000/api/v1/integrations/velociraptor/ingest \
+  -H "Content-Type: application/json" -b cookies.txt \
+  -d '{"case_id":7,"artifact":"Windows.System.Processes","client":"WS-042","content":"[{\"Pid\":1,\"Name\":\"explorer.exe\"}]"}'
+
+curl -X POST http://localhost:5000/api/v1/integrations/velociraptor/ingest \
+  -b cookies.txt -F case_id=7 -F artifact=Windows.System.Processes \
+  -F file=@processes.json
+```
+
+The response is `201` with `case`, `artifact`, `job`, `rows`, `findings`,
+`by_severity`, `timeline_events`, `detections_truncated`, `input_sha256` and
+`links` (`case`, `timeline`, `evidence`, `export_security_findings`).
+
+### CLI
+
+```bash
+# Validate and preview detections without writing
+python scripts/ingest_velociraptor.py --file processes.json --dry-run \
+    --artifact Windows.System.Processes
+
+# Create a new case
+python scripts/ingest_velociraptor.py --file processes.json \
+    --artifact Windows.System.Processes --client WS-042 \
+    --owner analyst --upload-dir uploads
+
+# Attach to an existing case (by id or key); JSONL/CSV and stdin also work
+python scripts/ingest_velociraptor.py --file results.jsonl --format jsonl \
+    --case-key CASE-20261224-A1B2C3
+```
+
+`--db-uri` or `FORENSIS_DB_URI` selects the database (default
+`instance/forensis.db`), `--tenant` overrides the tenant check, `--owner`
+assigns an auto-created case to an existing user and records the audit actor,
+and `--output` writes the JSON summary to a file.
+
+### Velociraptor API bridge
+
+A live Velociraptor API client (gRPC + mTLS, remote artifact collection, hunts)
+is not implemented or tested here because it needs a running Velociraptor
+server. The file adapter above is the supported integration boundary today;
+automation can export VQL to a shared directory and call the CLI or API.
+
+## ThreatDock Case Handoff Receiver
+
+`POST /api/v1/integrations/threatdock/handoff` is the receiving end of
+ThreatDock's case handoff. ThreatDock wraps a `security-findings` v0.1 bundle in
+an envelope (`event: "threatdock.case.handoff"`, `handoff`, `bundle`) and sends
+it with `Authorization: Bearer <token>` plus optional `X-ThreatDock-Event:
+case.handoff` and `X-ThreatDock-Case: <case_key>` headers.
+
+### Configuration
+
+| Environment / app config | Default | Purpose |
+| --- | --- | --- |
+| `FORENSIS_HANDOFF_TOKEN` | unset | Shared bearer token. The endpoint returns `503 handoff_not_configured` while unset and `401` for a missing/invalid token. |
+| `FORENSIS_HANDOFF_TENANT_ID` | `default` | Tenant that owns cases created by handoffs |
+| `FORENSIS_HANDOFF_OWNER` | unset | Existing Forensis username in the handoff tenant that owns imported cases. Without it handoff cases have no owner and are visible to admins/super-admins only. |
+
+Configure ThreatDock with destination `forensis`:
+`FORENSIS_HANDOFF_URL=https://forensis.example/api/v1/integrations/threatdock/handoff`
+and the same bearer secret in `FORENSIS_HANDOFF_TOKEN`. Terminate TLS at your
+reverse proxy; the receiver itself does not enforce HTTPS, and the bearer token
+is compared in constant time and never logged or echoed. Failed authentication
+writes `handoff.auth_failed` audit events (reason only, never the token).
+
+### Validation and contract
+
+The receiver validates the envelope and the embedded `security-findings` v0.1
+bundle before writing anything:
+
+- `event` must be `threatdock.case.handoff`; `handoff` and `bundle` are objects;
+- `handoff.case_key` must match `^[A-Za-z0-9][A-Za-z0-9._:-]*$` (max 64 chars)
+  and title/notes/severity/timestamps/alert ids are type- and length-checked;
+- `bundle.schema_version` must be `0.1`; findings and evidence must satisfy the
+  shared v0.1 required fields, enums, ID/asset/source/timestamp shapes and
+  referential integrity (finding evidence references exist, no duplicate IDs,
+  no orphan evidence, `evidence.finding_id` points at a referencing finding);
+- `bundle.summary.total`, `by_status` and `by_severity` must match the findings;
+- limits: at most 500 findings, 1,000 evidence records and 10 MiB request body
+  (`413` when exceeded; `400 invalid_handoff` with `details` for contract
+  violations; `409 case_exists` when the `case_key` is already known).
+
+Unknown fields on a finding or evidence record are rejected. Additional fields
+on the handoff block and bundle attributes are ignored for forward
+compatibility, so newer ThreatDock versions can add context without breaking
+older receivers.
+
+### Imported records
+
+| Handoff / bundle | Forensis record |
+| --- | --- |
+| `handoff.case_key` | `Case.case_key` (kept verbatim; duplicate keys are rejected) |
+| `handoff.title`, `handoff.notes`, `handoff.severity` | Case title (fallback `ThreatDock handoff <key>`), description and severity (`info` maps to `low`) |
+| Original envelope bytes | `Artifact` (`artifact_type: "threatdock_handoff"`, stored file + SHA-256) and case metadata (`source: "threatdock_handoff"`, handoff context, bundle summary) |
+| Bundle findings | `Finding` rows (`source_type: "threatdock"`) with severity, category, title, description, status, assignee (`attributes.assignee`), remediation, indicator (`identifiers.alert_id`/`rule_id`/asset id), event reference (bundle finding id) and the full finding plus referenced evidence in `raw_json` |
+| Triaged bundle findings | `triaged_at` from `updated_at`, `triaged_by: "ThreatDock"`; `open` findings stay untriaged |
+| Handoff receipt | `TimelineEvent` (`threatdock.handoff.received`) and `AnalysisJob` (`job_type: "threatdock_handoff"`, succeeded) plus `audit_log` action `handoff.received` |
+
+Imported findings are immediately triageable through the triage API/UI and
+exportable again as a `security-findings` bundle; the imported envelope stays in
+the artifact so the evidence manifest re-verifies it.
+
+```bash
+curl -X POST http://localhost:5000/api/v1/integrations/threatdock/handoff \
+  -H "Authorization: Bearer $FORENSIS_HANDOFF_TOKEN" \
+  -H "X-ThreatDock-Event: case.handoff" \
+  -H "Content-Type: application/json" \
+  --data @handoff.json
+```
+
+Response `201`:
+
+```json
+{
+  "event": "threatdock.case.handoff",
+  "case": {"id": 9, "case_key": "TD-20261224-A1B2C3", "title": "...", "severity": "critical", "created": true},
+  "artifact": {"id": 12, "sha256": "...", "size_bytes": 4096},
+  "job": {"id": 15, "state": "succeeded"},
+  "imported": {"findings": 2, "evidence": 2, "by_status": {"open": 1, "resolved": 1, "...": 0}},
+  "links": {"case": "...", "timeline": "...", "evidence": "...", "export_security_findings": "..."}
+}
+```
+
+Limitations: one shared bearer token per Forensis instance (no per-tenant
+tokens or HMAC signatures); evidence records are validated and preserved inside
+the raw finding/artifact but are not materialised as separate rows because
+Forensis has no `Evidence` table; duplicate delivery is rejected by `case_key`
+rather than merged; owner assignment requires `FORENSIS_HANDOFF_OWNER`.
 
 ## Production Profile (Optional)
 
@@ -530,7 +864,10 @@ Forensis/
 │   │   ├── analytics_service.py
 │   │   ├── job_service.py
 │   │   ├── rule_service.py
-│   │   └── case_investigation_service.py
+│   │   ├── case_investigation_service.py
+│   │   ├── finding_triage_service.py
+│   │   ├── velociraptor_ingest.py
+│   │   └── threatdock_handoff.py
 │   └── integrations/
 │       └── elk_loki.py
 ├── forensis_core/          # optional Rust PCAP engine (PyO3 + maturin)
@@ -550,6 +887,7 @@ Forensis/
 ├── scripts/
 │   ├── check_migration_drift.py
 │   ├── export_case.py
+│   ├── ingest_velociraptor.py
 │   ├── migrate_sqlite_to_postgres.py
 │   └── rule_qa.py
 ├── instance/
@@ -562,21 +900,25 @@ Forensis/
 └── requirements.txt
 ```
 
-## Velociraptor Integration (Planned)
+## Velociraptor Integration
 
-Forensis will support remote forensic acquisition via [Velociraptor](https://docs.velociraptor.app/):
+Forensis supports file-based [Velociraptor](https://docs.velociraptor.app/) VQL
+result ingestion today (no live server required). Export results from
+Velociraptor and import them through the API, CLI or the VQL Ingest page:
 
-- **Artifact collection**: Browse and collect Velociraptor artifacts directly from the Forensis UI.
-- **Automated hunts**: Schedule recurring memory/log/network collection jobs from Velociraptor agents.
-- **Evidence ingestion**: Ingest `.vql` results as Forensis artifacts, triggering the full detection pipeline.
-- **API bridge**: Configure Velociraptor API URL + credentials in Forensis admin panel.
+- **Evidence ingestion**: JSON, JSONL/NDJSON and CSV VQL results become a hashed
+  `velociraptor_vql` artifact, a completed `velociraptor` analysis job, findings
+  for suspicious rows and bounded timeline events (see
+  [Velociraptor VQL Ingestion](#velociraptor-vql-ingestion)).
+- **Case grouping**: attach an import to an existing case with `case_id` /
+  `--case-id` / `--case-key`, or let Forensis create a `VR-...` case.
+- **ThreatDock handoff**: cases handed off from ThreatDock are received through
+  `POST /api/v1/integrations/threatdock/handoff` (see
+  [ThreatDock Case Handoff Receiver](#threatdock-case-handoff-receiver)).
 
-```env
-# Planned — not yet active
-# FORENSIS_VELOCIRAPTOR_URL=https://velociraptor.internal:8000
-# FORENSIS_VELOCIRAPTOR_CLIENT_ID=forensis
-# FORENSIS_VELOCIRAPTOR_CLIENT_SECRET=
-```
+A live API bridge (gRPC/mTLS, remote artifact collection from the UI and
+scheduled hunts) is planned and is not implemented yet; the file adapter is the
+supported boundary.
 
 ## GRR Rapid Response (Planned)
 
@@ -605,6 +947,8 @@ Forensis will support remote forensic acquisition via [Velociraptor](https://doc
 - Enable MFA for privileged users.
 - Keep TI feed, baseline allowlist, and custom YARA rules under version control.
 - Review uploaded artifact handling and storage policy before production use.
+- Set a strong `FORENSIS_HANDOFF_TOKEN` before enabling the ThreatDock handoff receiver and serve it behind HTTPS; rotate the token like any other credential.
+- VQL imports accept untrusted content: rows are stored as evidence, detection heuristics are advisory, and the payload is never executed.
 
 ## License
 See [LICENSE](LICENSE).
