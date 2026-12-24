@@ -78,6 +78,9 @@
         <button @click="page='history'" :class="navClass('history')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
           🕐 History
         </button>
+        <button @click="openCases()" :class="navClass('cases')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
+          🗂️ Cases
+        </button>
       </div>
 
       <button @click="logout" class="w-full text-left px-3 py-2 rounded-lg text-sm text-gray-500 hover:text-red-400 hover:bg-red-900/20 transition mt-4">
@@ -132,6 +135,92 @@
         <p v-else class="text-gray-600">Loading...</p>
       </div>
 
+      <!-- Cases -->
+      <div v-if="page==='cases'">
+        <div class="flex items-center justify-between mb-6">
+          <h2 class="text-xl font-bold">Cases</h2>
+          <button @click="loadCases" class="text-xs text-cyan-400 hover:underline">Refresh</button>
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div class="lg:col-span-1 space-y-2">
+            <button v-for="c in cases" :key="c.id" @click="openCase(c.id)"
+              :class="selectedCase && selectedCase.case.id===c.id ? 'border-cyan-700 bg-cyan-900/20' : 'border-gray-800 bg-gray-900/40 hover:border-gray-700'"
+              class="w-full text-left p-3 border rounded-lg text-sm transition">
+              <div class="flex justify-between items-center">
+                <span class="font-medium">{{ c.case_key }}</span>
+                <span class="text-xs text-gray-500">{{ c.status }}</span>
+              </div>
+              <p class="text-gray-400 text-xs mt-1">{{ c.title }}</p>
+              <p class="text-gray-600 text-xs mt-1">{{ c.counts?.findings || 0 }} findings · {{ c.counts?.artifacts || 0 }} artifacts</p>
+            </button>
+            <p v-if="!cases.length" class="text-gray-600 text-sm">No cases yet. Run an analysis to create one.</p>
+          </div>
+
+          <div class="lg:col-span-2" v-if="selectedCase">
+            <div class="p-4 bg-gray-900/60 border border-gray-800 rounded-xl mb-4">
+              <div class="flex justify-between items-start gap-3">
+                <div>
+                  <h3 class="font-semibold">{{ selectedCase.case.title }}</h3>
+                  <p class="text-xs text-gray-500 mt-1">{{ selectedCase.case.case_key }} · {{ selectedCase.case.status }} · {{ selectedCase.case.severity }}</p>
+                </div>
+                <a :href="'/api/v1/cases/' + selectedCase.case.id + '/export/security-findings'"
+                  class="text-xs px-3 py-1.5 rounded-lg bg-cyan-900/40 border border-cyan-700/40 text-cyan-300 hover:bg-cyan-900/60 whitespace-nowrap">
+                  Export security-findings
+                </a>
+              </div>
+              <div class="flex gap-4 mt-4 text-xs">
+                <button @click="caseTab='timeline'" :class="caseTab==='timeline' ? 'text-cyan-300 border-b border-cyan-500' : 'text-gray-500'" class="pb-1">Timeline ({{ timeline.total }})</button>
+                <button @click="caseTab='evidence'" :class="caseTab==='evidence' ? 'text-cyan-300 border-b border-cyan-500' : 'text-gray-500'" class="pb-1">Evidence ({{ evidence?.count || 0 }})</button>
+                <button @click="caseTab='findings'" :class="caseTab==='findings' ? 'text-cyan-300 border-b border-cyan-500' : 'text-gray-500'" class="pb-1">Findings ({{ selectedCase.findings.length }})</button>
+              </div>
+            </div>
+
+            <div v-if="caseTab==='timeline'" class="space-y-2">
+              <div v-for="item in timeline.items" :key="item.id"
+                class="p-3 bg-gray-900/40 border border-gray-800 rounded-lg text-sm">
+                <div class="flex justify-between gap-2">
+                  <span class="font-medium">{{ item.title }}</span>
+                  <span class="text-[11px] text-gray-500 whitespace-nowrap">{{ item.timestamp.slice(0,19).replace('T',' ') }}</span>
+                </div>
+                <div class="flex flex-wrap gap-2 mt-1 text-[11px] text-gray-500">
+                  <span class="px-1.5 py-0.5 rounded bg-gray-800">{{ item.source }}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-gray-800">{{ item.event_type }}</span>
+                  <span v-if="item.severity" class="px-1.5 py-0.5 rounded bg-gray-800">{{ item.severity }}</span>
+                </div>
+              </div>
+              <p v-if="!timeline.items.length" class="text-gray-600 text-sm">No timeline events for this case.</p>
+            </div>
+
+            <div v-if="caseTab==='evidence'" class="space-y-2">
+              <div v-if="evidence" class="p-3 bg-gray-900/40 border border-gray-800 rounded-lg text-xs text-gray-400">
+                {{ evidence.summary.verified }} verified · {{ evidence.summary.mismatch }} mismatch · {{ evidence.summary.unavailable }} unavailable · {{ evidence.summary.unhashed }} unhashed
+              </div>
+              <div v-for="art in (evidence?.items || [])" :key="art.artifact_id"
+                class="p-3 bg-gray-900/40 border border-gray-800 rounded-lg text-sm">
+                <div class="flex justify-between gap-2">
+                  <span class="font-medium">{{ art.filename }}</span>
+                  <span :class="art.integrity.verified ? 'text-emerald-400' : 'text-amber-400'" class="text-xs">{{ art.integrity.status }}</span>
+                </div>
+                <p class="text-[11px] text-gray-500 mt-1 font-mono break-all">{{ art.sha256 || 'no recorded hash' }}</p>
+              </div>
+              <p v-if="evidence && !evidence.items.length" class="text-gray-600 text-sm">No artifacts recorded for this case.</p>
+            </div>
+
+            <div v-if="caseTab==='findings'" class="space-y-2">
+              <div v-for="f in selectedCase.findings" :key="f.id" class="p-3 bg-gray-900/40 border border-gray-800 rounded-lg text-sm">
+                <div class="flex justify-between gap-2">
+                  <span class="font-medium">{{ f.title }}</span>
+                  <span class="text-xs text-gray-400">{{ f.severity }}</span>
+                </div>
+                <p class="text-[11px] text-gray-500 mt-1">{{ f.source_type }} · {{ f.category || 'detection' }} · {{ f.indicator || 'no indicator' }}</p>
+              </div>
+              <p v-if="!selectedCase.findings.length" class="text-gray-600 text-sm">No findings recorded for this case.</p>
+            </div>
+          </div>
+          <div v-else class="lg:col-span-2 text-gray-600 text-sm">Select a case to view its timeline, evidence and findings.</div>
+        </div>
+      </div>
+
       <!-- Analyzer Pages -->
       <div v-if="page==='log-analyzer'" class="text-center py-20 text-gray-500">
         <p class="text-4xl mb-4">📋</p>
@@ -164,6 +253,11 @@ createApp({
     const mfaRequired = ref(false);
     const dashboard = ref({ counts: {}, recent_alerts: [], correlation: {} });
     const history = ref([]);
+    const cases = ref([]);
+    const selectedCase = ref(null);
+    const timeline = ref({ items: [], total: 0 });
+    const evidence = ref(null);
+    const caseTab = ref('timeline');
     const loginForm = reactive({ username: '', password: '', otp: '' });
 
     async function api(path, opts = {}) {
@@ -197,6 +291,7 @@ createApp({
         mfaRequired.value = false;
         await loadDashboard();
         await loadHistory();
+        await loadCases();
       } catch (e) {
         error.value = e.message || 'Login failed';
         mfaRequired.value = false;
@@ -221,6 +316,37 @@ createApp({
       } catch {}
     }
 
+    async function loadCases() {
+      try {
+        const data = await api('/api/v1/cases');
+        cases.value = data.items || [];
+      } catch {}
+    }
+
+    async function openCases() {
+      page.value = 'cases';
+      await loadCases();
+    }
+
+    async function openCase(id) {
+      caseTab.value = 'timeline';
+      selectedCase.value = null;
+      timeline.value = { items: [], total: 0 };
+      evidence.value = null;
+      try {
+        const [detail, timelineData, evidenceData] = await Promise.all([
+          api('/api/v1/cases/' + id),
+          api('/api/v1/cases/' + id + '/timeline?limit=100'),
+          api('/api/v1/cases/' + id + '/evidence'),
+        ]);
+        selectedCase.value = detail;
+        timeline.value = timelineData;
+        evidence.value = evidenceData;
+      } catch (e) {
+        error.value = e.message || 'Failed to load case';
+      }
+    }
+
     function navClass(p) {
       return page.value === p
         ? 'bg-cyan-900/30 text-cyan-300 border border-cyan-700/30'
@@ -232,12 +358,17 @@ createApp({
         user.value = await api('/api/v1/auth/me');
         await loadDashboard();
         await loadHistory();
+        await loadCases();
       } catch {
         user.value = null;
       }
     });
 
-    return { user, page, loading, error, mfaRequired, dashboard, history, loginForm, login, logout, loadDashboard, loadHistory, navClass };
+    return {
+      user, page, loading, error, mfaRequired, dashboard, history, cases, selectedCase,
+      timeline, evidence, caseTab, loginForm, login, logout, loadDashboard, loadHistory,
+      loadCases, openCases, openCase, navClass,
+    };
   }
 }).mount('#app');
 </script>

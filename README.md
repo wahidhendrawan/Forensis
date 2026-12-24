@@ -20,7 +20,7 @@ Forensis now uses a service-oriented internal architecture (modular monolith bas
 
 - **api-service** responsibilities:
   - auth, users, case registry, artifact registry, job submission, job status APIs.
-  - endpoints: `/api/cases`, `/api/jobs`, `/api/jobs/<id>`, `/api/jobs/<task_id>/status`.
+  - endpoints: `/api/cases`, `/api/jobs`, `/api/jobs/<id>`, `/api/jobs/<task_id>/status`, plus the case workspace under `/api/v1/cases`.
 - **analysis-workers** responsibilities:
   - dedicated Celery workers for `logs`, `network`, and `memory` analysis jobs.
   - queue-separated workers (`logs`, `network`, `memory`, `rules`) ready for queue-depth autoscaling.
@@ -128,6 +128,13 @@ These entities are persisted and linked per investigation to support reliable cr
 - View, delete, and review previous sessions.
 - Export JSON/CSV per analysis (`/export/<logs|network|memory>/<history_id>/<json|csv>`), scoped like the history views.
 - Export report bundle with the latest analysis of each type you are allowed to see.
+
+### 10. Case Investigation Workspace
+- Unified cross-source timeline per case (`/api/v1/cases/<id>/timeline`) merging artifact registration, job lifecycle, findings, Sigma rule matches and analysis markers.
+- Analyzers accept an optional `case_id` so log, network and memory analyses can be grouped under one investigation.
+- Evidence chain-of-custody manifest (`/api/v1/cases/<id>/evidence`) with live SHA-256 re-verification of stored artifacts.
+- Finding/evidence export as a `security-findings` v0.1 bundle (`/api/v1/cases/<id>/export/security-findings`), also available offline through `scripts/export_case.py`.
+- Cases workspace in the SPA for browsing timelines, evidence integrity and findings.
 
 ## Stack
 - Flask
@@ -291,6 +298,110 @@ pip install ./forensis_core   # builds and installs the wheel; rerun after chang
 Additional APIs:
 - `/api/search/events`
 - `/api/analytics/overview`
+- `/api/v1/cases`, `/api/v1/cases/<id>`, `/api/v1/cases/<id>/timeline`, `/api/v1/cases/<id>/evidence`, `/api/v1/cases/<id>/export/security-findings`
+
+## Case Investigation and Evidence Export
+
+Cases group artifacts and analysis jobs under one investigation. The API v1
+workspace endpoints are tenant-scoped and follow the same ownership rules as
+the rest of the API (admins see every case in their tenant, analysts see their
+own cases, super-admins see all tenants):
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/v1/cases` | List accessible cases with artifact/job/finding/rule/timeline counters |
+| `GET /api/v1/cases/<id>` | Case detail: artifacts, jobs, findings, rule matches and workspace links |
+| `GET /api/v1/cases/<id>/timeline` | Unified timeline across log, network, memory, artifact and rule sources |
+| `GET /api/v1/cases/<id>/evidence` | Artifact chain of custody with live SHA-256 verification |
+| `GET /api/v1/cases/<id>/export/security-findings` | Download a `security-findings` v0.1 bundle |
+
+### Unified timeline
+
+`GET /api/v1/cases/<id>/timeline` merges these sources into one chronological
+list: `artifact.registered`, `job.queued`, `job.started`, `job.completed` /
+`job.failed` / `job.partial`, `finding.detected`, `<engine>.match` and the
+analysis markers stored in `TimelineEvent`. Say `source=logs`, `kind=finding`,
+`severity=high`, `q=powershell`, `since=...`, `until=...`, `limit=200`,
+`order=desc` to narrow it down. A completed job that already wrote an
+`*.analysis.complete` marker is not duplicated by a second `job.completed`
+event.
+
+Log, network and memory analyzers accept an optional `case_id` (form field or
+query parameter, also offered as an "Add to Case" selector in the classic
+forms). A case can therefore hold artifacts and analyses from several sources,
+and one timeline covers all of them; submissions without `case_id` keep the
+existing behaviour of auto-creating a per-type daily case.
+
+Every item carries `id`, `timestamp`, `kind`, `source`, `event_type`, `title`,
+`severity`, `refs`, `details` and an `integrity_hash` (SHA-256 over a canonical
+serialization of the event). Re-reading an unchanged case yields the same
+hashes, so a timeline excerpt can be checked against a later export.
+
+### Evidence chain of custody
+
+`GET /api/v1/cases/<id>/evidence` lists every artifact in the case together
+with its ingestion SHA-256, size, storage reference, uploader, related analysis
+jobs and an ordered custody trail (`artifact.registered`, `job.submitted`,
+`job.<state>`). With the default `verify=1`, the stored file is read again and
+hashed:
+
+- `verified`: recomputed SHA-256 matches the recorded hash;
+- `mismatch`: the file changed after ingestion;
+- `unavailable`: a recorded hash exists but the stored file is missing;
+- `unhashed`: the artifact has no recorded hash (for example an inline paste);
+- `skipped`: `verify=0` was requested.
+
+The response never exposes the server-side storage path. Verification is also
+written to the audit log (`case.evidence.verify` / `case.evidence.view`).
+
+### security-findings export
+
+`GET /api/v1/cases/<id>/export/security-findings` returns a bundle following the
+shared `security-findings` v0.1 format (`Finding`, `Evidence` and `Bundle`
+documents with `schema_version: "0.1"`, fixed status/severity buckets and
+referential integrity between findings and evidence). Forensis findings and
+Sigma rule matches are mapped as follows:
+
+| Forensis record | security-findings mapping |
+| --- | --- |
+| `Finding` | finding; `title`/`description`/`created_at` kept, severity normalized to the five-level scale, category mapped to the shared enum, status `open` |
+| Sigma `RuleMatch` | finding with category `alert` and `identifiers.rule_id` |
+| `RuleMatch` with `finding_id` set | attached to the linked finding as supporting evidence instead of a duplicate finding |
+| Finding / rule match record | evidence `kind: "match"`; the serialized record is `content`, and `hash`/`size_bytes` describe that exact UTF-8 content |
+| `Artifact` | evidence `kind: "artifact"` with the ingestion SHA-256; shared by every finding produced from that artifact |
+| `Case` / `Artifact` | `asset` (`type: "case"` or `type: "artifact"`, id, name, `case:<case_key>` location) |
+
+Finding IDs are deterministic per case (`forensis:finding:<digest>` and
+`forensis:rule:<digest>`), evidence IDs are derived from their finding, and
+duplicate detections get a numeric suffix. Detection evidence content is capped
+at 16,384 characters; when truncated, the hash and size describe the stored
+content and `metadata.content_truncated` / `metadata.original_content_chars`
+record what happened. Forensis does not track per-finding triage state, remediation or
+external references, so exported findings are `open` and those optional fields
+are omitted rather than invented. Artifact hashes are the values recorded at
+ingestion; run the evidence endpoint to re-verify stored files.
+
+The same exports are available offline through the CLI, which talks directly to
+the database and does not need a running web server or Celery worker:
+
+```bash
+python scripts/export_case.py --list
+python scripts/export_case.py --case-key CASE-20261224-A1B2C3 \
+    --format security-findings --output bundle.json
+python scripts/export_case.py --case-id 7 --format timeline --source logs \
+    --since 2026-12-24T00:00:00Z
+python scripts/export_case.py --case-id 7 --format evidence --no-verify
+```
+
+Use `--db-uri` or `FORENSIS_DB_URI` to point at a specific database (default:
+`instance/forensis.db`), and `--tenant` to refuse cases outside a tenant.
+
+Known limits: the timeline endpoint builds a case's events in memory before
+filtering and slicing, so very large cases should use `since`/`until` or the
+CLI; live evidence verification reads each stored artifact in full; finding
+lifecycle fields (status changes, remediation, references) are not modelled in
+Forensis yet; and analyses started without a `case_id` remain in separate
+auto-created per-type cases.
 
 ## Production Profile (Optional)
 
@@ -418,7 +529,8 @@ Forensis/
 │   │   ├── event_search_service.py
 │   │   ├── analytics_service.py
 │   │   ├── job_service.py
-│   │   └── rule_service.py
+│   │   ├── rule_service.py
+│   │   └── case_investigation_service.py
 │   └── integrations/
 │       └── elk_loki.py
 ├── forensis_core/          # optional Rust PCAP engine (PyO3 + maturin)
@@ -437,6 +549,7 @@ Forensis/
 ├── qa_datasets/
 ├── scripts/
 │   ├── check_migration_drift.py
+│   ├── export_case.py
 │   ├── migrate_sqlite_to_postgres.py
 │   └── rule_qa.py
 ├── instance/

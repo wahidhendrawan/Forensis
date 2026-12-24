@@ -14,9 +14,18 @@
         <form method="post" enctype="multipart/form-data">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <div class="row g-3">
-                <div class="col-md-9">
+                <div class="col-md-5">
                     <label class="form-label">PCAP File</label>
                     <input type="file" name="pcap_file" class="form-control" required>
+                </div>
+                <div class="col-md-4">
+                    <label class="form-label">Add to Case (optional)</label>
+                    <select name="case_id" class="form-select">
+                        <option value="">Create a new case automatically</option>
+                        {% for c in cases or [] %}
+                        <option value="{{ c.id }}" {% if selected_case_id and selected_case_id|string == c.id|string %}selected{% endif %}>{{ c.case_key }} — {{ c.title }}</option>
+                        {% endfor %}
+                    </select>
                 </div>
                 <div class="col-md-3 d-flex align-items-end">
                     <button class="btn btn-primary w-100">Analyze PCAP</button>

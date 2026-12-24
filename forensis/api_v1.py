@@ -1,13 +1,24 @@
 """REST API v1 blueprint for Forensis SPA frontend."""
 
-from flask import Blueprint, jsonify, request
+import json
+import re
+
+from flask import Blueprint, jsonify, make_response, request, url_for
 from flask_login import current_user, login_required, login_user, logout_user
 
 from forensis import login_throttle
 from forensis.analyzers.correlation_engine import correlate_recent_analyses
 from forensis.audit import audit_log
-from forensis.models import AnalysisHistory, User
+from forensis.models import AnalysisHistory, Case, User, db
 from forensis.services.analytics_service import clickhouse_overview, history_overview_fallback
+from forensis.services.case_investigation_service import (
+    build_case_detail,
+    build_case_timeline,
+    build_evidence_manifest,
+    build_security_findings_bundle,
+    case_counts,
+    case_summary,
+)
 
 api = Blueprint("api_v1", __name__, url_prefix="/api/v1")
 
@@ -28,6 +39,40 @@ def _tenant_history_query():
     if not current_user.has_role("super_admin"):
         query = query.filter(AnalysisHistory.tenant_id == current_user.tenant_id)
     return query
+
+
+def _case_list_query():
+    query = Case.query
+    if not current_user.has_role("super_admin"):
+        query = query.filter(Case.tenant_id == current_user.tenant_id)
+        if not current_user.has_role("admin"):
+            query = query.filter(Case.owner_user_id == current_user.id)
+    return query
+
+
+def _accessible_case(case_id):
+    """Return ``(case, None)`` when the current user may read the case."""
+    case = db.session.get(Case, int(case_id))
+    if not case:
+        return None, (jsonify({"error": "not_found"}), 404)
+    if current_user.has_role("super_admin"):
+        return case, None
+    if case.tenant_id != current_user.tenant_id:
+        return None, (jsonify({"error": "forbidden"}), 403)
+    if not current_user.has_role("admin") and case.owner_user_id != current_user.id:
+        return None, (jsonify({"error": "forbidden"}), 403)
+    return case, None
+
+
+def _truthy_query_arg(value, default=True):
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 @api.route("/auth/me")
@@ -87,6 +132,127 @@ def auth_logout():
     audit_log("auth.logout", "succeeded")
     logout_user()
     return jsonify({"status": "ok"})
+
+
+@api.route("/cases")
+@login_required
+def cases():
+    limit = max(1, min(request.args.get("limit", 100, type=int) or 100, 500))
+    offset = max(0, request.args.get("offset", 0, type=int) or 0)
+    status = (request.args.get("status") or "").strip().lower()
+
+    query = _case_list_query()
+    if status:
+        query = query.filter(Case.status == status)
+    total = query.count()
+    rows = query.order_by(Case.updated_at.desc(), Case.id.desc()).offset(offset).limit(limit).all()
+
+    items = []
+    for case in rows:
+        item = case_summary(case)
+        item["counts"] = case_counts(case)
+        items.append(item)
+    return jsonify(
+        {
+            "items": items,
+            "count": len(items),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+    )
+
+
+@api.route("/cases/<int:case_id>")
+@login_required
+def case_detail(case_id):
+    case, error = _accessible_case(case_id)
+    if error:
+        return error
+    payload = build_case_detail(case)
+    payload["links"] = {
+        "timeline": url_for("api_v1.case_timeline", case_id=case.id),
+        "evidence": url_for("api_v1.case_evidence", case_id=case.id),
+        "export_security_findings": url_for(
+            "api_v1.case_export_security_findings", case_id=case.id
+        ),
+    }
+    return jsonify(payload)
+
+
+@api.route("/cases/<int:case_id>/timeline")
+@login_required
+def case_timeline(case_id):
+    case, error = _accessible_case(case_id)
+    if error:
+        return error
+    order = (request.args.get("order") or "asc").strip().lower()
+    try:
+        payload = build_case_timeline(
+            case,
+            sources=request.args.get("source"),
+            kinds=request.args.get("kind"),
+            severities=request.args.get("severity"),
+            query=request.args.get("q"),
+            since=request.args.get("since"),
+            until=request.args.get("until"),
+            limit=request.args.get("limit"),
+            order=order,
+        )
+    except ValueError as exc:
+        return jsonify({"error": "invalid_filter", "detail": str(exc)}), 400
+    return jsonify(payload)
+
+
+@api.route("/cases/<int:case_id>/evidence")
+@login_required
+def case_evidence(case_id):
+    case, error = _accessible_case(case_id)
+    if error:
+        return error
+    verify = _truthy_query_arg(request.args.get("verify"), default=True)
+    payload = build_evidence_manifest(case, verify=verify)
+    audit_log(
+        "case.evidence.verify" if verify else "case.evidence.view",
+        "succeeded",
+        resource_type="case",
+        resource_id=case.case_key,
+        metadata={
+            "verify": verify,
+            "artifacts": payload["summary"]["artifacts"],
+            "verified": payload["summary"]["verified"],
+            "mismatch": payload["summary"]["mismatch"],
+            "unavailable": payload["summary"]["unavailable"],
+        },
+    )
+    return jsonify(payload)
+
+
+@api.route("/cases/<int:case_id>/export/security-findings")
+@login_required
+def case_export_security_findings(case_id):
+    case, error = _accessible_case(case_id)
+    if error:
+        return error
+    bundle = build_security_findings_bundle(case, generated_by=current_user.username)
+    audit_log(
+        "case.export",
+        "succeeded",
+        resource_type="case",
+        resource_id=case.case_key,
+        metadata={
+            "format": "security-findings",
+            "findings": bundle["summary"]["total"],
+            "evidence": len(bundle["evidence"]),
+        },
+    )
+    safe_key = re.sub(r"[^A-Za-z0-9._-]+", "-", str(case.case_key or f"case-{case.id}")).strip("-")
+    filename = f"{safe_key or f'case-{case.id}'}-security-findings.json"
+    response = make_response(json.dumps(bundle, indent=2, ensure_ascii=False))
+    response.headers["Content-Type"] = "application/json"
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @api.route("/dashboard")
