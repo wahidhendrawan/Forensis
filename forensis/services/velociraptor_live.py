@@ -657,6 +657,12 @@ def run_live_query(
     HTTP responses.
     """
     args = build_query_args(config, vql, env_vars=env_vars, timeout_seconds=timeout_seconds)
+    # The program to execute is the configured, resolved Velociraptor binary;
+    # operator input only travels in the remaining argv tokens (the VQL query
+    # and --env flags). Passing ``executable=`` explicitly keeps the trusted
+    # program path separate from the data arguments and makes that boundary
+    # visible to static analysis.
+    executable = args[0]
     effective_timeout = config.timeout_seconds if timeout_seconds is None else timeout_seconds
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="forensis-velociraptor-") as workdir:
@@ -664,6 +670,7 @@ def run_live_query(
             try:
                 process = subprocess.Popen(
                     args,
+                    executable=executable,
                     stdin=subprocess.DEVNULL,
                     stdout=stdout_file,
                     stderr=stderr_file,
