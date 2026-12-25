@@ -37,6 +37,7 @@ from forensis.models import (
 )
 from forensis.services.finding_triage_service import (
     finding_summary as triage_finding_summary,
+    finding_sla,
     normalize_finding_status,
     triage_summary,
 )
@@ -547,6 +548,8 @@ def _raw_timeline_events(case: Case) -> List[Dict[str, Any]]:
                 "event_ref": finding.event_ref,
                 "status": normalize_finding_status(finding.status),
                 "assignee": finding.assignee,
+                "due_at": to_rfc3339(finding.due_at),
+                "sla_state": finding_sla(finding)["state"],
             },
         )
 
@@ -895,6 +898,8 @@ def _finding_content(case: Case, finding: Finding) -> Tuple[str, bool, int]:
             "triage_note": finding.triage_note,
             "triaged_at": to_rfc3339(finding.triaged_at),
             "triaged_by": finding.triaged_by,
+            "due_at": to_rfc3339(finding.due_at),
+            "sla": finding_sla(finding),
             "updated_at": to_rfc3339(finding.updated_at),
             "created_at": to_rfc3339(finding.created_at),
             "raw": finding.get_raw(),
@@ -1165,12 +1170,16 @@ def build_security_findings_bundle(
             record["attributes"]["triaged_by"] = str(finding.triaged_by)[:150]
         if finding.triaged_at:
             record["attributes"]["triaged_at"] = to_rfc3339(finding.triaged_at)
+        if finding.due_at:
+            record["attributes"]["due_at"] = to_rfc3339(finding.due_at)
+            record["attributes"]["sla_state"] = finding_sla(finding)["state"]
         triage_touched = bool(
             triage_status != "open"
             or finding.assignee
             or finding.remediation
             or finding.triage_note
             or finding.triaged_at
+            or finding.due_at
         )
         if triage_touched:
             updated_at = to_rfc3339(finding.updated_at or finding.triaged_at or finding.created_at)

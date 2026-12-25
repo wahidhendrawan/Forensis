@@ -284,6 +284,9 @@ class Finding(JsonTextMixin, db.Model):
     triage_note = db.Column(db.Text, nullable=True)
     triaged_at = db.Column(db.DateTime, nullable=True)
     triaged_by = db.Column(db.String(150), nullable=True)
+    # Remediation deadline used for the finding SLA view. ``None`` means no
+    # due date has been set; the derived SLA state is computed on read.
+    due_at = db.Column(db.DateTime, nullable=True, index=True)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
     case = db.relationship("Case", backref="findings")

@@ -137,14 +137,16 @@ These entities are persisted and linked per investigation to support reliable cr
 - Cases workspace in the SPA for browsing timelines, evidence integrity and findings.
 
 ### 11. Finding Triage Lifecycle
-- Per-finding lifecycle status (`open`, `triaged`, `in_progress`, `resolved`, `accepted`, `false_positive`), assignee, remediation text and triage note.
-- `GET /api/v1/findings`, `GET /api/v1/findings/<id>` and `PATCH /api/v1/findings/<id>` (plus `POST .../triage`) with viewer read / editor update roles.
-- Every change is written to the audit log (`finding.triage_updated`) and exposed through `GET /api/v1/findings/<id>/history`.
-- Triage fields flow into the case timeline, case detail and the `security-findings` export (status, remediation, `updated_at`, assignee/triage attributes).
-- Findings tab in the Cases workspace has inline status, assignee, remediation and note controls.
+- Per-finding lifecycle status (`open`, `triaged`, `in_progress`, `resolved`, `accepted`, `false_positive`), assignee, remediation text, triage note and remediation deadline (`due_at`).
+- `GET /api/v1/findings`, `GET /api/v1/findings/<id>`, `PATCH /api/v1/findings/<id>` (plus `POST .../triage`) and `POST /api/v1/findings/bulk-triage` with viewer read / editor update roles.
+- Derived SLA state (`none`, `on_track`, `due_soon`, `overdue`, `closed`), overdue filters and due-date sorting for triage queues.
+- Every change is written to the audit log (`finding.triage_updated`) and exposed through `GET /api/v1/findings/<id>/history`; bulk updates tag each audit event with batch context.
+- Triage fields flow into the case timeline, case detail and the `security-findings` export (status, remediation, `updated_at`, assignee/due date/triage attributes).
+- Findings tab in the Cases workspace has inline status, assignee, due date, remediation and note controls plus checkbox-driven bulk triage and SLA counters.
 
 ### 12. Velociraptor VQL Ingestion and ThreatDock Handoff
 - Import Velociraptor VQL results as JSON, JSONL/NDJSON or CSV through `POST /api/v1/integrations/velociraptor/ingest` or `scripts/ingest_velociraptor.py`.
+- Run live Velociraptor API operations through the official CLI API client (gRPC + mTLS): ad-hoc VQL query, hunt creation and hunt-result ingestion via `POST /api/v1/integrations/velociraptor/live/{query,hunts,hunt-results}` or `scripts/velociraptor_live.py`.
 - The file adapter creates/reuses a case, stores the raw payload as a SHA-256-verified artifact, records a completed analysis job, turns suspicious rows into findings and adds a bounded row timeline.
 - Strict validation and limits: UTF-8 only, 5 MiB payload cap, 5,000 rows, 200 columns, bounded field/row storage and clear 400/413 errors (no silent truncation of rows).
 - `POST /api/v1/integrations/threatdock/handoff` receives ThreatDock `threatdock.case.handoff` envelopes (bearer token), validates the `security-findings` v0.1 bundle and imports it as a triageable case with the original envelope stored as evidence.
@@ -234,6 +236,10 @@ CELERY_RESULT_BACKEND=redis://redis:6379/0
 # FORENSIS_DB_POOL_RECYCLE=1800
 # Optional display timezone (default: Asia/Jakarta / GMT+7)
 # FORENSIS_DISPLAY_TZ=Asia/Jakarta
+# Optional Velociraptor live API bridge (mount the binary + API config into the container first)
+# FORENSIS_VELOCIRAPTOR_BIN=/opt/velociraptor/velociraptor
+# FORENSIS_VELOCIRAPTOR_API_CONFIG=/opt/velociraptor/api.config.yaml
+# FORENSIS_VELOCIRAPTOR_TIMEOUT_SECONDS=60
 ```
 
 3. The image runs as non-root uid `10001`. On Linux hosts, make the bind-mounted data directories writable for it:
@@ -439,13 +445,41 @@ shared `security-findings` v0.1 format:
 | `false_positive` | Investigated and dismissed |
 
 Each `Finding` row carries `status`, `assignee`, `remediation`, `triage_note`,
-`triaged_at`, `triaged_by` and `updated_at`, added by migration
-`20261224_0001_finding_triage`. Updates are validated and strict: unknown
-fields, unknown statuses, non-string values and over-long text are rejected
-with `400` instead of being silently ignored. `assignee`, `remediation` and
-`note` accept an empty string or `null` to clear the value; `note` is an alias
-for `triage_note`. Status aliases such as `false positive`, `in-progress` or
-`closed` are normalized for reads and exports.
+`triaged_at`, `triaged_by` and `updated_at` (migration
+`20261224_0001_finding_triage`) plus `due_at` (migration
+`20261225_0001_finding_sla`). Updates are validated and strict: unknown fields,
+unknown statuses, non-string values, ambiguous dates and over-long text are
+rejected with `400` instead of being silently ignored. `assignee`,
+`remediation`, `note` and `due_at` accept an empty string or `null` to clear
+the value; `note` is an alias for `triage_note`. Status aliases such as
+`false positive`, `in-progress` or `closed` are normalized for reads and
+exports.
+
+### Due date and SLA
+
+`due_at` is the remediation deadline. A datetime value must carry a timezone
+(`Z` or an offset) and is stored as the equivalent UTC instant; a date-only
+value (`2026-12-31`) means the end of that day in UTC
+(`2026-12-31T23:59:59.999999Z`). Naive datetimes are rejected so the deadline
+is never ambiguous.
+
+SLA state is derived on read from `status`, `due_at` and the current time; it
+is never persisted, so no stale SLA flag can be left behind:
+
+| State | Condition |
+| --- | --- |
+| `none` | no `due_at` |
+| `overdue` | open finding with `due_at` in the past |
+| `due_soon` | open finding due within the next 24 hours |
+| `on_track` | open finding due more than 24 hours from now |
+| `closed` | finding in `resolved`, `accepted` or `false_positive`; the SLA clock stops, even if the deadline passed |
+
+Every finding payload includes `due_at` and `sla` (`state`, `is_overdue`,
+`due_soon`, `remaining_seconds`, `due_soon_hours`). List and case summaries
+include SLA counts (`by_state`, `with_due`, `overdue`, `due_soon`,
+`unassigned_overdue`). The list filters `sla=<state>[,<state>]` and
+`overdue=1` use the same rules, and `sort=due` orders findings with a deadline
+first (earliest first) with no-deadline findings last.
 
 ### Triage API
 
@@ -456,6 +490,11 @@ for `triage_note`. Status aliases such as `false positive`, `in-progress` or
 | `GET` | `/api/v1/findings/<id>/history` | viewer | `finding.triage_updated` audit events, newest first |
 | `PATCH` | `/api/v1/findings/<id>` | editor/admin | Update `status`, `assignee`, `remediation` and/or `note` |
 | `POST` | `/api/v1/findings/<id>/triage` | editor/admin | Same payload as `PATCH` |
+| `POST` | `/api/v1/findings/bulk-triage` | editor/admin | Apply one triage payload (including `due_at`) to up to 200 findings |
+
+`GET /api/v1/findings` also accepts `sla` (comma-separated states), `overdue=1`
+and `sort` (`updated` default, `created`, `due`). The response `triage` object
+carries `total`, `by_status`, `assigned`, `unassigned` and `sla`.
 
 Access follows the existing case ownership rules: admins see every finding in
 their tenant, analysts see findings in cases they own (or jobs they submitted),
@@ -482,15 +521,48 @@ Response:
   "updated_fields": ["assignee", "remediation", "status", "triage_note"],
   "triaged_at": "2026-12-24T10:15:00.000000Z",
   "triaged_by": "analyst",
+  "due_at": null,
+  "sla": {"due_at": null, "state": "none", "is_overdue": false, "due_soon": false, "remaining_seconds": null, "due_soon_hours": 24},
   "links": {"self": "...", "history": "...", "case": "..."}
 }
 ```
 
 Successful changes write a `finding.triage_updated` audit event with
 `resource_type: "finding"`, `resource_id: <finding id>` and metadata containing
-the case id/key, new status/assignee and a per-field change set (remediation
-and note are recorded as before/after presence, length and a short preview).
-Rejected updates write no audit event and change nothing.
+the case id/key, new status/assignee, `due_at`, derived `sla_state` and a
+per-field change set (remediation and note are recorded as before/after
+presence, length and a short preview; `due_at` as before/after RFC 3339
+timestamps). Rejected updates write no audit event and change nothing.
+
+### Bulk triage
+
+`POST /api/v1/findings/bulk-triage` applies one validated triage payload to a
+set of findings:
+
+```bash
+curl -X POST http://localhost:5000/api/v1/findings/bulk-triage \
+  -H "Content-Type: application/json" -b cookies.txt \
+  -d '{"ids":[42,43,44],"updates":{"status":"in_progress","assignee":"alice@example.com","due_at":"2026-12-31"}}'
+```
+
+- `ids` is a non-empty array of unique positive integer ids (numeric strings
+  are accepted) up to 200 entries. `updates` accepts the same fields as
+  `PATCH /api/v1/findings/<id>` and must contain at least one change.
+- Access is checked for every id before anything is written. The batch is
+  all-or-nothing: any missing id returns `404` (`missing_ids`), any inaccessible
+  id returns `403` (`forbidden_ids`), and in both cases nothing is updated and
+  no audit event is written.
+- Findings whose values already match are reported as unchanged and write no
+  audit event. Changed findings are committed in one transaction and each gets
+  its own `finding.triage_updated` audit event tagged with `bulk: true`,
+  `bulk_size` and `bulk_requested_ids`.
+- The response contains `requested`, `updated`, `unchanged`, `updated_ids`,
+  `updated_fields` and a `results` array with each finding summary, `changed`
+  and `updated_fields`.
+
+Clear deadlines for a batch with
+`{"ids":[42,43],"updates":{"due_at":""}}`; clearing `assignee`, `remediation` or
+`note` works the same way with an empty string.
 
 ### Triage in the workspace and export
 
@@ -506,17 +578,23 @@ Rejected updates write no audit event and change nothing.
 - The Cases workspace Findings tab exposes inline status, assignee,
   remediation and note controls and shows the triage summary.
 
-Limitations: triage is stored on `Finding` rows only. Standalone Sigma
-`RuleMatch` rows are exported as `open` findings and are not triageable until a
-finding row is linked to them; bulk triage and SLA/due-date fields are not
-modelled yet.
+Limitations: triage and SLA fields are stored on `Finding` rows only.
+Standalone Sigma `RuleMatch` rows are exported as `open` findings without a due
+date and are not triageable until a finding row is linked to them. `closed`
+means the SLA clock has stopped; it does not record whether a finding was
+closed before or after its deadline, and closed findings are never counted as
+overdue. Bulk triage applies the same payload to every selected finding (no
+per-finding overrides), is limited to 200 findings per request and is
+all-or-nothing on access failures.
 
 ## Velociraptor VQL Ingestion
 
-Forensis ingests VQL results through a file adapter rather than a live
-Velociraptor gRPC client. Export results with `velociraptor query --format json`,
-`velociraptor artifacts collect <Artifact> --format json`, or a VQL drilldown
-download, then import the JSON/JSONL/CSV through the API or CLI.
+Forensis ingests VQL results through a file adapter and, when configured, live
+Velociraptor API operations (see
+[Velociraptor Live API Bridge](#velociraptor-live-api-bridge)). Export results
+with `velociraptor query --format json`, `velociraptor artifacts collect
+<Artifact> --format json`, or a VQL drilldown download, then import the
+JSON/JSONL/CSV through the API or CLI.
 
 ### Accepted input shapes
 
@@ -643,12 +721,202 @@ python scripts/ingest_velociraptor.py --file results.jsonl --format jsonl \
 assigns an auto-created case to an existing user and records the audit actor,
 and `--output` writes the JSON summary to a file.
 
-### Velociraptor API bridge
+## Velociraptor Live API Bridge
 
-A live Velociraptor API client (gRPC + mTLS, remote artifact collection, hunts)
-is not implemented or tested here because it needs a running Velociraptor
-server. The file adapter above is the supported integration boundary today;
-automation can export VQL to a shared directory and call the CLI or API.
+Velociraptor's automation API is a streaming gRPC service protected by mutual
+TLS. The official `velociraptor` binary ships a built-in API client, so
+Forensis drives that client headlessly instead of vendoring the protobuf
+definitions and a gRPC stack:
+
+```text
+velociraptor --api_config api.config.yaml query <VQL> --format jsonl --timeout 60 --env Key=Value
+```
+
+The client certificate, key and CA live in the API client config created on
+the Velociraptor server:
+
+```bash
+velociraptor --config server.config.yaml config api_client --name forensis --role api,investigator api.config.yaml
+```
+
+The Forensis API user needs the `api` role for queries plus the permissions for
+the operations you intend to allow (`investigator`/`reader` for reads,
+`start_hunt` for hunts; see Velociraptor's API and artifact security docs).
+Forensis admins can run ad-hoc VQL, so the certificate is the real permission
+boundary; grant the least privilege that covers your workflows.
+
+### Configuration
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `FORENSIS_VELOCIRAPTOR_BIN` | `velociraptor` | Binary name on `PATH` or absolute path to the Velociraptor CLI |
+| `FORENSIS_VELOCIRAPTOR_API_CONFIG` | unset | Path to the API client config (mTLS certificate + connection string). Unset disables live operations (`503 velociraptor_not_configured`); the file adapter keeps working. |
+| `FORENSIS_VELOCIRAPTOR_TIMEOUT_SECONDS` | `60` | Default per-query timeout, clamped to 1–300 seconds |
+
+The binary runs without a shell, in a temporary working directory, with a
+minimal passthrough environment, a hard process timeout, a 5 MiB stdout cap and
+stderr kept out of HTTP responses. In Docker deployments, mount the
+`velociraptor` binary and the API config into the container and set these
+variables in `.env` (the compose `forensis` service loads `.env`).
+
+`GET /api/v1/integrations/velociraptor/live/status` (editor/admin) reports
+`ready`, `binary_found`, `api_config_found`, `api_config_valid`, the effective
+timeout, the supported operations and the known limitations without exposing
+filesystem paths. Live action endpoints require the Forensis `admin` role.
+The API config must be a client config carrying `api_connection_string` and
+`name`; anything else (for example a server config) is rejected with
+`503 velociraptor_config_invalid` so the Velociraptor CLI can never fall back
+to running a query locally on the Forensis host.
+
+### Live operations
+
+| Method | Path | Role | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/integrations/velociraptor/live/status` | editor/admin | Bridge readiness and limitations |
+| `POST` | `/api/v1/integrations/velociraptor/live/query` | admin | Run ad-hoc VQL through the API and ingest the rows |
+| `POST` | `/api/v1/integrations/velociraptor/live/hunts` | admin | Create a hunt through VQL `hunt()` |
+| `POST` | `/api/v1/integrations/velociraptor/live/hunt-results` | admin | Read one hunt artifact's results through `hunt_results()` and ingest them |
+
+#### Query
+
+```bash
+curl -X POST http://localhost:5000/api/v1/integrations/velociraptor/live/query \
+  -H "Content-Type: application/json" -b cookies.txt \
+  -d '{"vql":"SELECT * FROM info()","env":{"Host":"WS-042"},"artifact":"Windows.System.Processes","client":"WS-042","case_id":7}'
+```
+
+- `vql` (required) is the VQL text. `env` is an optional map of VQL environment
+  variables (strings, numbers or booleans; structured values should be
+  JSON-encoded and decoded with `parse_json()` in VQL). Variable values are
+  passed as `--env` flags and are **not** written to the audit log; only the
+  variable names are. The audit event stores a SHA-256, length and 200-character
+  preview of the VQL, so do not embed secrets in VQL text.
+- Optional: `case_id`, `artifact` (default `Velociraptor.LiveQuery`), `client`,
+  `title` (new cases only) and `timeout_seconds` (1–300, overriding the
+  configured default).
+- Output is streamed as JSONL and ingested with the same parser, limits,
+  detection heuristics, artifact storage and timeline rules as the file
+  adapter. A query that returns zero rows still records the case, the empty
+  artifact, a succeeded job and the ingest timeline event.
+- The response is `201` with the ingest summary plus a `live` object
+  (`operation`, `transport`, `vql_sha256`, `vql_chars`, `env_keys`,
+  `timeout_seconds`, `duration_ms`, `stdout_bytes`) and `links`.
+- Malformed upstream output returns `502 velociraptor_invalid_output`; a
+  Velociraptor exit failure returns `502 velociraptor_query_failed`; timeouts
+  return `504 velociraptor_timeout`. Upstream stderr is recorded in the failed
+  audit event (`stderr_preview`, 500 chars) but is not returned to the client.
+
+#### Hunt creation
+
+```bash
+curl -X POST http://localhost:5000/api/v1/integrations/velociraptor/live/hunts \
+  -H "Content-Type: application/json" -b cookies.txt \
+  -d '{"artifacts":["Windows.System.Pslist"],"description":"Triage WS-042","spec":{"Windows.System.Pslist":{"Pid":4}},"tags":["forensis"],"case_id":7}'
+```
+
+- `artifacts` (required, 1–32 validated artifact names) is the hunt target;
+  `spec` optionally maps artifact names (must be listed in `artifacts`) to
+  parameter dicts; optional `description` (≤1024 chars), `tags`,
+  `include_labels`, `exclude_labels` (≤32 entries each), `expires_hours` (1–720,
+  default 24), `pause` (default `true`) and `case_id`.
+- **Hunts are created paused by default** so nothing runs on endpoints until an
+  operator starts the hunt in Velociraptor. Pass `"pause": false` to start
+  collection immediately.
+- Artifacts, spec, labels and tags are serialised to one JSON environment
+  variable (`HuntParams`) and decoded by a constant VQL query with
+  `parse_json(data=HuntParams)`; request values are never interpolated into VQL
+  text.
+- With `case_id`, Forensis records a `velociraptor.hunt.created` timeline event
+  and `last_velociraptor_hunt` case metadata; the response `links` point at the
+  case. Without `case_id` the hunt is only audited (`velociraptor.live.hunt`),
+  with `resource_type: "velociraptor"` and `resource_id: <hunt id>`.
+- The response is `201` with `hunt` (`hunt_id`, `paused`, artifacts,
+  description, labels, `expires_hours`, `case_id`), `case`, `case_key`, a
+  bounded `rows` preview of the raw `hunt()` result, `row_count` and `live`.
+  Missing/invalid `HuntId` from Velociraptor returns
+  `502 velociraptor_hunt_failed` and leaves the case unchanged.
+
+#### Hunt results
+
+```bash
+curl -X POST http://localhost:5000/api/v1/integrations/velociraptor/live/hunt-results \
+  -H "Content-Type: application/json" -b cookies.txt \
+  -d '{"hunt_id":"H.ABC123DEF","artifact":"Windows.System.Pslist","source":"BasicInformation","case_id":7}'
+```
+
+- `hunt_id` is required. Optional `artifact` and `source` select one hunt
+  artifact/source; when `artifact` is omitted Velociraptor's `hunt_results()`
+  defaults to the first artifact in the hunt. `source` requires `artifact`.
+  Optional `case_id`, `title` (new cases only) and `timeout_seconds`.
+- The constant query is `SELECT * FROM hunt_results(hunt_id=HuntId, ...)` with
+  validated values passed as environment variables. Results are ingested like
+  a live query with `ingest_source: "live_hunt"`; the default artifact label is
+  the requested artifact or `Velociraptor.Hunt.<hunt_id>`.
+- There is no automatic polling or wait: call `hunt-results` again after the
+  hunt has run. The response is `201` with the ingest summary plus `live`.
+
+#### Audit and CLI
+
+Successful operations write `velociraptor.live.query`, `velociraptor.live.hunt`
+or `velociraptor.live.hunt_results` audit events in addition to the
+`velociraptor.ingest` event written by the shared ingestion pipeline. Failed
+operations are audited with `status: "failed"`, the error code and any stderr
+preview.
+
+The same operations are available headlessly without a web session:
+
+```bash
+python scripts/velociraptor_live.py status
+
+python scripts/velociraptor_live.py query \
+  --vql "SELECT * FROM info()" --artifact Windows.System.Processes \
+  --env Host=WS-042 --owner analyst
+
+# Hunts are paused unless --no-pause is passed
+python scripts/velociraptor_live.py hunt \
+  --artifact Windows.System.Pslist --description "Triage WS-042" \
+  --case-key CASE-20261224-A1B2C3
+
+python scripts/velociraptor_live.py hunt-results --hunt-id H.ABC123DEF \
+  --artifact Windows.System.Pslist --case-key CASE-20261224-A1B2C3
+```
+
+`--velociraptor-bin`, `--api-config` and `--timeout` override the environment;
+`--db-uri`/`FORENSIS_DB_URI`, `--tenant`, `--owner` and `--output` work like
+the file-ingest CLI. Exit codes: `2` invalid input or rejected request, `3`
+configuration/database/case not found, `4` forbidden, `5` upstream
+Velociraptor failure or timeout. `--verbose` prints the captured Velociraptor
+stderr excerpt on failure.
+
+### Limitations and gaps
+
+- The bridge depends on the `velociraptor` binary and an API client config on
+  the Forensis host; it does not implement a native Python gRPC client and
+  cannot run live operations without that binary.
+- Only `query`, `hunt` creation and `hunt_results` ingestion are exposed. VFS
+  file downloads, `PushEvents` streaming and `LSP` query validation are not
+  bridged.
+- Hunts are not auto-started, awaited or polled by Forensis; starting a paused
+  hunt and deciding when to fetch results stays an operator decision.
+- `hunt_results` reads one artifact/source per call; reading every artifact in
+  a multi-artifact hunt requires one call per artifact.
+- A per-client collection wait (`collect_client()` + `source()`) is possible
+  through the live query endpoint as raw VQL, but has no dedicated endpoint or
+  result waiting UI.
+- Velociraptor's built-in API client exits `0` when a server-side query
+  timeout cancels the stream; the bridge treats known timeout markers in
+  stderr (`Collection timed out`, `Query API timeout reached`, `Timeout Error`)
+  as `504`. A hang in the client process itself is caught by the hard process
+  timeout.
+- Live actions are admin-only in Forensis and the policy is checked before the
+  Velociraptor binary is executed; access to the Velociraptor server itself is
+  governed by the API certificate roles.
+- CI exercises the bridge through a stub CLI (real subprocess boundary, argv,
+  environment, timeout, output caps, endpoints and audit), not against a live
+  Velociraptor server. Run `live/status` and a benign query in your environment
+  before enabling hunts. The `hunt()` result shape varies across Velociraptor
+  versions; the bridge accepts `HuntId` at the top level, as `hunt_id`, or
+  nested under `Request`.
 
 ## ThreatDock Case Handoff Receiver
 
@@ -867,6 +1135,7 @@ Forensis/
 │   │   ├── case_investigation_service.py
 │   │   ├── finding_triage_service.py
 │   │   ├── velociraptor_ingest.py
+│   │   ├── velociraptor_live.py
 │   │   └── threatdock_handoff.py
 │   └── integrations/
 │       └── elk_loki.py
@@ -889,7 +1158,8 @@ Forensis/
 │   ├── export_case.py
 │   ├── ingest_velociraptor.py
 │   ├── migrate_sqlite_to_postgres.py
-│   └── rule_qa.py
+│   ├── rule_qa.py
+│   └── velociraptor_live.py
 ├── instance/
 ├── uploads/
 ├── Dockerfile
@@ -902,9 +1172,10 @@ Forensis/
 
 ## Velociraptor Integration
 
-Forensis supports file-based [Velociraptor](https://docs.velociraptor.app/) VQL
-result ingestion today (no live server required). Export results from
-Velociraptor and import them through the API, CLI or the VQL Ingest page:
+Forensis supports both file-based [Velociraptor](https://docs.velociraptor.app/)
+VQL result ingestion (no live server required) and live API operations through
+the official Velociraptor CLI API client. Export results or query a live server
+and import them through the API, CLI or the VQL Ingest page:
 
 - **Evidence ingestion**: JSON, JSONL/NDJSON and CSV VQL results become a hashed
   `velociraptor_vql` artifact, a completed `velociraptor` analysis job, findings
@@ -915,10 +1186,10 @@ Velociraptor and import them through the API, CLI or the VQL Ingest page:
 - **ThreatDock handoff**: cases handed off from ThreatDock are received through
   `POST /api/v1/integrations/threatdock/handoff` (see
   [ThreatDock Case Handoff Receiver](#threatdock-case-handoff-receiver)).
-
-A live API bridge (gRPC/mTLS, remote artifact collection from the UI and
-scheduled hunts) is planned and is not implemented yet; the file adapter is the
-supported boundary.
+- **Live API bridge**: run ad-hoc VQL, create hunts (paused by default) and
+  ingest hunt results through the official CLI API client (gRPC + mTLS). See
+  [Velociraptor Live API Bridge](#velociraptor-live-api-bridge) for
+  configuration, endpoints, safety defaults and the documented gaps.
 
 ## GRR Rapid Response (Planned)
 
@@ -948,6 +1219,8 @@ supported boundary.
 - Keep TI feed, baseline allowlist, and custom YARA rules under version control.
 - Review uploaded artifact handling and storage policy before production use.
 - Set a strong `FORENSIS_HANDOFF_TOKEN` before enabling the ThreatDock handoff receiver and serve it behind HTTPS; rotate the token like any other credential.
+- Treat the Velociraptor API client config (`api.config.yaml`, containing a private key and certificate) as a secret: mount it read-only, restrict file permissions and rotate the API client certificate before expiry. Use a least-privilege Velociraptor API user and keep Forensis live actions limited to admins.
+- Live hunts are created paused by default; review `artifacts`, `spec` and label targets before starting a hunt or passing `pause: false`.
 - VQL imports accept untrusted content: rows are stored as evidence, detection heuristics are advisory, and the payload is never executed.
 
 ## License

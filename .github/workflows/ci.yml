@@ -46,12 +46,14 @@ jobs:
           python -m py_compile forensis/services/case_investigation_service.py
           python -m py_compile forensis/services/finding_triage_service.py
           python -m py_compile forensis/services/velociraptor_ingest.py
+          python -m py_compile forensis/services/velociraptor_live.py
           python -m py_compile forensis/services/threatdock_handoff.py
           python -m py_compile forensis/api_v1.py
           python -m py_compile scripts/migrate_sqlite_to_postgres.py
           python -m py_compile scripts/check_migration_drift.py
           python -m py_compile scripts/export_case.py
           python -m py_compile scripts/ingest_velociraptor.py
+          python -m py_compile scripts/velociraptor_live.py
 
       - name: Alembic migration drift check
         run: |
