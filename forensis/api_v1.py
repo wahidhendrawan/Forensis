@@ -4,10 +4,11 @@ import hmac
 import json
 import os
 import re
+from datetime import datetime, timezone
 
 from flask import Blueprint, current_app, jsonify, make_response, request, url_for
 from flask_login import current_user, login_required, login_user, logout_user
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 
 from forensis import login_throttle
 from forensis.analyzers.correlation_engine import correlate_recent_analyses
@@ -24,12 +25,15 @@ from forensis.services.case_investigation_service import (
 )
 from forensis.services.finding_triage_service import (
     TriageValidationError,
+    apply_finding_bulk_triage,
     apply_finding_filters,
     apply_finding_triage,
     finding_history,
     finding_summary,
     normalize_finding_status,
+    parse_bulk_triage_payload,
     record_triage_audit,
+    sla_summary,
 )
 from forensis.services.threatdock_handoff import (
     HandoffConflictError,
@@ -41,6 +45,17 @@ from forensis.services.velociraptor_ingest import (
     MAX_INPUT_BYTES as VQL_MAX_INPUT_BYTES,
     VqlIngestError,
     ingest_velociraptor_results,
+)
+from forensis.services.velociraptor_live import (
+    VqlLiveError,
+    create_live_hunt,
+    live_bridge_config,
+    live_hunt_results_and_ingest,
+    live_query_and_ingest,
+    live_status,
+    parse_hunt_request,
+    parse_hunt_results_request,
+    parse_live_query_request,
 )
 
 api = Blueprint("api_v1", __name__, url_prefix="/api/v1")
@@ -98,15 +113,15 @@ def _truthy_query_arg(value, default=True):
     return default
 
 
-def _accessible_finding(finding_id):
-    """Return ``(finding, None)`` when the current user may read the finding."""
+def _finding_access(finding_id):
+    """Return ``(finding, None)`` or ``(None, "not_found"|"forbidden")``."""
     finding = db.session.get(Finding, int(finding_id))
     if not finding:
-        return None, (jsonify({"error": "not_found"}), 404)
+        return None, "not_found"
     if current_user.has_role("super_admin"):
         return finding, None
     if finding.tenant_id != current_user.tenant_id:
-        return None, (jsonify({"error": "forbidden"}), 403)
+        return None, "forbidden"
     if current_user.has_role("admin"):
         return finding, None
     if finding.case_id:
@@ -117,7 +132,17 @@ def _accessible_finding(finding_id):
         job = db.session.get(AnalysisJob, finding.analysis_job_id)
         if job and job.tenant_id == current_user.tenant_id and job.submitted_by_user_id == current_user.id:
             return finding, None
-    return None, (jsonify({"error": "forbidden"}), 403)
+    return None, "forbidden"
+
+
+def _accessible_finding(finding_id):
+    """Return ``(finding, None)`` when the current user may read the finding."""
+    finding, code = _finding_access(finding_id)
+    if code == "not_found":
+        return None, (jsonify({"error": "not_found"}), 404)
+    if code == "forbidden":
+        return None, (jsonify({"error": "forbidden"}), 403)
+    return finding, None
 
 
 def _finding_list_query():
@@ -467,6 +492,9 @@ def case_export_security_findings(case_id):
 def findings():
     limit = max(1, min(request.args.get("limit", 100, type=int) or 100, 500))
     offset = max(0, request.args.get("offset", 0, type=int) or 0)
+    sort = (request.args.get("sort") or "updated").strip().lower()
+    if sort not in {"updated", "created", "due"}:
+        return jsonify({"error": "invalid_filter", "details": ["sort must be one of: updated, created, due"]}), 400
     case_id = (request.args.get("case_id") or "").strip()
     if case_id:
         if not case_id.isdigit():
@@ -475,6 +503,7 @@ def findings():
         if error:
             return error
     query = _finding_list_query()
+    now = datetime.now(timezone.utc)
     try:
         query = apply_finding_filters(
             query,
@@ -485,6 +514,9 @@ def findings():
             source_type=request.args.get("source_type"),
             q=request.args.get("q"),
             unassigned=request.args.get("unassigned"),
+            sla=request.args.get("sla"),
+            overdue=request.args.get("overdue"),
+            now=now,
         )
     except TriageValidationError as exc:
         return jsonify({"error": "invalid_filter", "details": exc.details}), 400
@@ -497,13 +529,22 @@ def findings():
         normalized = normalize_finding_status(status)
         by_status[normalized] = by_status.get(normalized, 0) + int(count)
     assigned = query.filter(Finding.assignee.isnot(None), Finding.assignee != "").count()
-
-    rows = (
-        query.order_by(Finding.updated_at.desc(), Finding.created_at.desc(), Finding.id.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    sla = sla_summary(
+        query.with_entities(Finding.status, Finding.due_at, Finding.assignee).all(),
+        now=now,
     )
+
+    if sort == "due":
+        order_by = (
+            case((Finding.due_at.is_(None), 1), else_=0),
+            Finding.due_at.asc(),
+            Finding.id.asc(),
+        )
+    elif sort == "created":
+        order_by = (Finding.created_at.desc(), Finding.id.desc())
+    else:
+        order_by = (Finding.updated_at.desc(), Finding.created_at.desc(), Finding.id.desc())
+    rows = query.order_by(*order_by).offset(offset).limit(limit).all()
     case_keys = _case_key_map(row.case_id for row in rows)
     items = []
     for row in rows:
@@ -517,11 +558,13 @@ def findings():
             "total": total,
             "limit": limit,
             "offset": offset,
+            "sort": sort,
             "triage": {
                 "total": total,
                 "by_status": by_status,
                 "assigned": assigned,
                 "unassigned": total - assigned,
+                "sla": sla,
             },
         }
     )
@@ -584,6 +627,65 @@ def finding_triage(finding_id):
         "case": url_for("api_v1.case_detail", case_id=finding.case_id) if finding.case_id else None,
     }
     return jsonify(response)
+
+
+@api.route("/findings/bulk-triage", methods=["POST"])
+@login_required
+def finding_bulk_triage():
+    """Apply one triage payload to several accessible findings atomically."""
+    if not current_user.has_role("editor", "admin"):
+        return jsonify({"error": "forbidden"}), 403
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
+    try:
+        parsed = parse_bulk_triage_payload(payload)
+    except TriageValidationError as exc:
+        return jsonify({"error": "invalid_bulk_triage", "details": exc.details}), 400
+
+    findings = []
+    missing_ids = []
+    forbidden_ids = []
+    for finding_id in parsed["ids"]:
+        finding, code = _finding_access(finding_id)
+        if code == "not_found":
+            missing_ids.append(finding_id)
+        elif code == "forbidden":
+            forbidden_ids.append(finding_id)
+        else:
+            findings.append(finding)
+    if missing_ids:
+        return (
+            jsonify(
+                {
+                    "error": "not_found",
+                    "detail": "One or more findings were not found; nothing was updated.",
+                    "details": ["finding(s) not found: " + ", ".join(str(item) for item in missing_ids)],
+                    "missing_ids": missing_ids,
+                }
+            ),
+            404,
+        )
+    if forbidden_ids:
+        return (
+            jsonify(
+                {
+                    "error": "forbidden",
+                    "detail": "One or more findings are not accessible; nothing was updated.",
+                    "details": ["finding(s) forbidden: " + ", ".join(str(item) for item in forbidden_ids)],
+                    "forbidden_ids": forbidden_ids,
+                }
+            ),
+            403,
+        )
+    try:
+        result = apply_finding_bulk_triage(findings, payload, actor=current_user)
+    except TriageValidationError as exc:
+        return jsonify({"error": "invalid_bulk_triage", "details": exc.details}), 400
+    result["links"] = {
+        "findings": url_for("api_v1.findings"),
+    }
+    return jsonify(result)
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +757,150 @@ def velociraptor_ingest():
         ),
     }
     result["case_key"] = case_key
+    return jsonify(result), 201
+
+
+# ---------------------------------------------------------------------------
+# Velociraptor live API bridge
+# ---------------------------------------------------------------------------
+
+
+def _live_error_response(error):
+    return (
+        jsonify({"error": error.code, "detail": error.detail, "details": error.details}),
+        error.status_code,
+    )
+
+
+def _live_payload():
+    payload = request.get_json(silent=True)
+    return payload if payload is not None else {}
+
+
+def _live_links(case_id):
+    return {
+        "case": url_for("api_v1.case_detail", case_id=case_id),
+        "timeline": url_for("api_v1.case_timeline", case_id=case_id),
+        "evidence": url_for("api_v1.case_evidence", case_id=case_id),
+        "export_security_findings": url_for(
+            "api_v1.case_export_security_findings", case_id=case_id
+        ),
+    }
+
+
+def _live_case_error(case_id):
+    if case_id is None:
+        return None
+    _, error = _accessible_case(case_id)
+    return error
+
+
+@api.route("/integrations/velociraptor/live/status")
+@login_required
+def velociraptor_live_status():
+    if not current_user.has_role("editor", "admin"):
+        return jsonify({"error": "forbidden"}), 403
+    return jsonify(live_status(current_app.config))
+
+
+@api.route("/integrations/velociraptor/live/query", methods=["POST"])
+@login_required
+def velociraptor_live_query():
+    if not current_user.has_role("admin"):
+        return jsonify({"error": "forbidden"}), 403
+    payload = _live_payload()
+    try:
+        parsed = parse_live_query_request(payload)
+    except VqlLiveError as exc:
+        return _live_error_response(exc)
+    error = _live_case_error(parsed["case_id"])
+    if error:
+        return error
+    try:
+        result = live_query_and_ingest(
+            parsed,
+            config=live_bridge_config(current_app.config),
+            actor=current_user,
+            tenant_id=current_user.tenant_id,
+            upload_dir=current_app.config.get("UPLOAD_FOLDER"),
+            source="live_api",
+        )
+    except VqlLiveError as exc:
+        return _live_error_response(exc)
+    except VqlIngestError as exc:
+        return _error_response(exc)
+    case_id = result["case"]["id"]
+    result["case_key"] = result["case"]["case_key"]
+    result["links"] = _live_links(case_id)
+    return jsonify(result), 201
+
+
+@api.route("/integrations/velociraptor/live/hunts", methods=["POST"])
+@login_required
+def velociraptor_live_hunt():
+    if not current_user.has_role("admin"):
+        return jsonify({"error": "forbidden"}), 403
+    payload = _live_payload()
+    try:
+        parsed = parse_hunt_request(payload)
+    except VqlLiveError as exc:
+        return _live_error_response(exc)
+    error = _live_case_error(parsed["case_id"])
+    if error:
+        return error
+    try:
+        result = create_live_hunt(
+            parsed,
+            config=live_bridge_config(current_app.config),
+            actor=current_user,
+            tenant_id=current_user.tenant_id,
+        )
+    except VqlLiveError as exc:
+        return _live_error_response(exc)
+    except VqlIngestError as exc:
+        return _error_response(exc)
+    case = result.get("case")
+    if case:
+        result["case_key"] = case["case_key"]
+        result["links"] = {
+            "case": url_for("api_v1.case_detail", case_id=case["id"]),
+            "timeline": url_for("api_v1.case_timeline", case_id=case["id"]),
+        }
+    else:
+        result["case_key"] = None
+        result["links"] = {"case": None, "timeline": None}
+    return jsonify(result), 201
+
+
+@api.route("/integrations/velociraptor/live/hunt-results", methods=["POST"])
+@login_required
+def velociraptor_live_hunt_results():
+    if not current_user.has_role("admin"):
+        return jsonify({"error": "forbidden"}), 403
+    payload = _live_payload()
+    try:
+        parsed = parse_hunt_results_request(payload)
+    except VqlLiveError as exc:
+        return _live_error_response(exc)
+    error = _live_case_error(parsed["case_id"])
+    if error:
+        return error
+    try:
+        result = live_hunt_results_and_ingest(
+            parsed,
+            config=live_bridge_config(current_app.config),
+            actor=current_user,
+            tenant_id=current_user.tenant_id,
+            upload_dir=current_app.config.get("UPLOAD_FOLDER"),
+            source="live_hunt",
+        )
+    except VqlLiveError as exc:
+        return _live_error_response(exc)
+    except VqlIngestError as exc:
+        return _error_response(exc)
+    case_id = result["case"]["id"]
+    result["case_key"] = result["case"]["case_key"]
+    result["links"] = _live_links(case_id)
     return jsonify(result), 201
 
 

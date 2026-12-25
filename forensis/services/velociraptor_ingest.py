@@ -556,13 +556,22 @@ def parse_velociraptor_results(
     content_type: Any = None,
     artifact: Any = None,
     client: Any = None,
+    allow_empty: bool = False,
 ) -> Dict[str, Any]:
     """Parse VQL output into cleaned rows plus envelope metadata.
 
     Raises ``VqlIngestError`` with an HTTP-oriented ``status_code`` and a
-    stable ``code`` for every invalid or oversized input.
+    stable ``code`` for every invalid or oversized input. ``allow_empty`` is
+    used by the live bridge: a live query that legitimately returns zero rows
+    is still recorded as an artifact/job instead of being rejected.
     """
-    text, raw_bytes = _as_utf8_text(raw)
+    try:
+        text, raw_bytes = _as_utf8_text(raw)
+    except VqlIngestError as exc:
+        if allow_empty and exc.code == "empty_vql_payload":
+            text, raw_bytes = "", b""
+        else:
+            raise
     fmt = _detect_format(format, filename=filename, content_type=content_type, text=text)
     metadata: Dict[str, Any] = {}
     if fmt == "json":
@@ -596,7 +605,7 @@ def parse_velociraptor_results(
             skipped_rows += 1
             continue
         rows.append(cleaned)
-    if not rows:
+    if not rows and not allow_empty:
         raise VqlIngestError("VQL payload contains no usable rows", details=["Rows were empty or contained no columns."])
 
     artifact_name = _clean_text(artifact, MAX_ARTIFACT_NAME_LENGTH) or metadata.get("artifact") or "VQL"
@@ -812,6 +821,7 @@ def ingest_velociraptor_results(
     actor_email: Optional[str] = None,
     upload_dir: Optional[str] = None,
     source: str = "api",
+    allow_empty: bool = False,
 ) -> Dict[str, Any]:
     """Import VQL results into a case and return a JSON-serializable summary.
 
@@ -826,6 +836,7 @@ def ingest_velociraptor_results(
         content_type=content_type,
         artifact=artifact_name,
         client=client,
+        allow_empty=allow_empty,
     )
     meta = parsed["metadata"]
     rows = parsed["rows"]

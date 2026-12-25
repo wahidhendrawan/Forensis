@@ -3,31 +3,45 @@
 A ``Finding`` starts in the ``open`` status and moves through the shared
 ``security-findings`` v0.1 status vocabulary (``open``, ``triaged``,
 ``in_progress``, ``resolved``, ``accepted``, ``false_positive``). Each triage
-update can also set the assignee, the remediation text and an analyst note.
+update can also set the assignee, the remediation text, an analyst note and
+the remediation deadline (``due_at``).
+
+The deadline powers the derived SLA view: ``none`` (no due date), ``on_track``,
+``due_soon`` (within 24 hours), ``overdue`` and ``closed`` (the finding is in a
+closed status, so the clock no longer runs). SLA state is always computed from
+the stored fields and the current time, never persisted.
 
 The HTTP API and the ``security-findings`` export both read these helpers, so
 the stored lifecycle is the single source of truth for what is exported.
 Every successful change is written to the audit log under the
-``finding.triage_updated`` action.
+``finding.triage_updated`` action, including bulk triage updates, which
+additionally tag the audit metadata with their batch context.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 
 from forensis.audit import audit_log
-from forensis.models import AuditLog, FINDING_STATUSES, Finding, db
+from forensis.models import AuditLog, Case, FINDING_STATUSES, Finding, db
 
 TRIAGE_STATUSES: Tuple[str, ...] = tuple(FINDING_STATUSES)
 DEFAULT_STATUS = "open"
 MAX_ASSIGNEE_LENGTH = 255
 MAX_REMEDIATION_LENGTH = 4000
 MAX_NOTE_LENGTH = 2000
+MAX_DUE_AT_LENGTH = 64
+MAX_BULK_FINDINGS = 200
 HISTORY_LIMIT_DEFAULT = 100
 HISTORY_LIMIT_MAX = 500
+
+SLA_STATES: Tuple[str, ...] = ("none", "on_track", "due_soon", "overdue", "closed")
+SLA_CLOSED_STATUSES = frozenset({"resolved", "accepted", "false_positive"})
+SLA_DUE_SOON_HOURS = 24
 
 _AUDIT_ACTION = "finding.triage_updated"
 
@@ -52,14 +66,18 @@ STATUS_ALIASES = {
     "falsepositive": "false_positive",
 }
 
-_ALLOWED_PAYLOAD_KEYS = {"status", "assignee", "remediation", "note", "triage_note"}
-_SIGNAL_FIELDS = ("status", "assignee", "remediation", "triage_note")
+_ALLOWED_PAYLOAD_KEYS = {"status", "assignee", "remediation", "note", "triage_note", "due_at"}
+_SIGNAL_FIELDS = ("status", "assignee", "remediation", "triage_note", "due_at")
+_BULK_ALLOWED_KEYS = {"ids", "updates"}
 _FIELD_LABELS = {
     "status": "status",
     "assignee": "assignee",
     "remediation": "remediation",
     "triage_note": "triage_note",
+    "due_at": "due_at",
 }
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class TriageValidationError(ValueError):
@@ -111,6 +129,49 @@ def _parse_optional_text(value: Any, field: str, limit: int) -> Optional[str]:
     return text
 
 
+def parse_due_at(value: Any) -> Optional[datetime]:
+    """Validate a remediation deadline and return a naive UTC datetime.
+
+    ``None`` (or an empty string) clears the deadline. A date-only value
+    (``YYYY-MM-DD``) means the end of that day in UTC. A datetime value must
+    carry a timezone (``Z`` or an offset); naive datetimes are rejected so the
+    stored deadline is never ambiguous. The result is stored as naive UTC,
+    matching every other timestamp column in the database.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TriageValidationError(["due_at must be an ISO-8601 string or null"])
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > MAX_DUE_AT_LENGTH:
+        raise TriageValidationError([f"due_at must be at most {MAX_DUE_AT_LENGTH} characters"])
+    if _DATE_ONLY_RE.match(text):
+        try:
+            day = datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            raise TriageValidationError(
+                ["due_at must be a valid ISO-8601 date (YYYY-MM-DD) or datetime"]
+            )
+        return day.replace(hour=23, minute=59, second=59, microsecond=999999)
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        raise TriageValidationError(
+            [
+                "due_at must be an ISO-8601 date or datetime with timezone, "
+                "e.g. 2026-12-31 or 2026-12-31T17:00:00Z"
+            ]
+        )
+    if parsed.tzinfo is None:
+        raise TriageValidationError(
+            ["due_at datetime must include a timezone offset (e.g. Z or +07:00)"]
+        )
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def parse_triage_payload(payload: Any) -> Dict[str, Any]:
     """Validate an update payload and return normalized field updates.
 
@@ -147,9 +208,11 @@ def parse_triage_payload(payload: Any) -> Dict[str, Any]:
         updates["triage_note"] = _parse_optional_text(
             raw_note, "triage_note", MAX_NOTE_LENGTH
         )
+    if "due_at" in payload:
+        updates["due_at"] = parse_due_at(payload.get("due_at"))
     if not updates:
         raise TriageValidationError(
-            ["at least one of status, assignee, remediation or note is required"]
+            ["at least one of status, assignee, remediation, note or due_at is required"]
         )
     return updates
 
@@ -181,6 +244,62 @@ def _actor_name(actor: Any) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# SLA / due date
+# ---------------------------------------------------------------------------
+
+
+def _sla_state(*, status: Any, due_at: Any, now: Any = None) -> str:
+    """Return the derived SLA state for a finding's status and deadline."""
+    due = _as_utc(due_at)
+    if due is None:
+        return "none"
+    if normalize_finding_status(status) in SLA_CLOSED_STATUSES:
+        return "closed"
+    current = _as_utc(now) or datetime.now(timezone.utc)
+    remaining = (due - current).total_seconds()
+    if remaining < 0:
+        return "overdue"
+    if remaining <= SLA_DUE_SOON_HOURS * 3600:
+        return "due_soon"
+    return "on_track"
+
+
+def finding_sla(finding: Finding, *, now: Any = None) -> Dict[str, Any]:
+    """Return the derived SLA payload for one finding."""
+    current = _as_utc(now) or datetime.now(timezone.utc)
+    due = _as_utc(finding.due_at)
+    state = _sla_state(status=finding.status, due_at=finding.due_at, now=current)
+    remaining = int((due - current).total_seconds()) if due is not None else None
+    return {
+        "due_at": _rfc3339(finding.due_at),
+        "state": state,
+        "is_overdue": state == "overdue",
+        "due_soon": state == "due_soon",
+        "remaining_seconds": remaining,
+        "due_soon_hours": SLA_DUE_SOON_HOURS,
+    }
+
+
+def sla_summary(rows: Iterable[Any], *, now: Any = None) -> Dict[str, Any]:
+    """Aggregate SLA states for ``(status, due_at, assignee)`` rows."""
+    current = _as_utc(now) or datetime.now(timezone.utc)
+    by_state = {state: 0 for state in SLA_STATES}
+    unassigned_overdue = 0
+    for status, due_at, assignee in rows:
+        state = _sla_state(status=status, due_at=due_at, now=current)
+        by_state[state] += 1
+        if state == "overdue" and not str(assignee or "").strip():
+            unassigned_overdue += 1
+    return {
+        "by_state": by_state,
+        "with_due": by_state["on_track"] + by_state["due_soon"] + by_state["overdue"] + by_state["closed"],
+        "overdue": by_state["overdue"],
+        "due_soon": by_state["due_soon"],
+        "unassigned_overdue": unassigned_overdue,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------------------------
 
@@ -205,6 +324,8 @@ def finding_summary(finding: Finding, *, include_raw: bool = False) -> Dict[str,
         "triage_note": finding.triage_note,
         "triaged_at": _rfc3339(finding.triaged_at),
         "triaged_by": finding.triaged_by,
+        "due_at": _rfc3339(finding.due_at),
+        "sla": finding_sla(finding),
         "created_at": _rfc3339(finding.created_at),
         "updated_at": _rfc3339(finding.updated_at),
     }
@@ -213,11 +334,12 @@ def finding_summary(finding: Finding, *, include_raw: bool = False) -> Dict[str,
     return payload
 
 
-def triage_summary(findings: Iterable[Finding]) -> Dict[str, Any]:
+def triage_summary(findings: Iterable[Finding], *, now: Any = None) -> Dict[str, Any]:
     counts = {status: 0 for status in TRIAGE_STATUSES}
     total = 0
     assigned = 0
     with_remediation = 0
+    sla_rows: List[Tuple[Any, Any, Any]] = []
     for finding in findings:
         total += 1
         counts[normalize_finding_status(finding.status)] += 1
@@ -225,12 +347,14 @@ def triage_summary(findings: Iterable[Finding]) -> Dict[str, Any]:
             assigned += 1
         if finding.remediation:
             with_remediation += 1
+        sla_rows.append((finding.status, finding.due_at, finding.assignee))
     return {
         "total": total,
         "by_status": counts,
         "assigned": assigned,
         "unassigned": total - assigned,
         "with_remediation": with_remediation,
+        "sla": sla_summary(sla_rows, now=now),
     }
 
 
@@ -283,6 +407,9 @@ def apply_finding_filters(
     source_type: Any = None,
     q: Any = None,
     unassigned: Any = None,
+    sla: Any = None,
+    overdue: Any = None,
+    now: Any = None,
 ):
     """Apply the shared list filters to a ``Finding`` query."""
     if case_id is not None:
@@ -326,6 +453,34 @@ def apply_finding_filters(
     text_unassigned = str(unassigned or "").strip().lower()
     if text_unassigned in {"1", "true", "yes", "on"}:
         query = query.filter(or_(Finding.assignee.is_(None), Finding.assignee == ""))
+    current = _as_utc(now) or datetime.now(timezone.utc)
+    now_naive = current.replace(tzinfo=None)
+    due_soon_cutoff = now_naive + timedelta(hours=SLA_DUE_SOON_HOURS)
+    closed_statuses = tuple(SLA_CLOSED_STATUSES)
+
+    def _sla_condition(state: str):
+        if state == "none":
+            return Finding.due_at.is_(None)
+        if state == "closed":
+            return and_(Finding.due_at.isnot(None), Finding.status.in_(closed_statuses))
+        open_due = and_(Finding.due_at.isnot(None), ~Finding.status.in_(closed_statuses))
+        if state == "overdue":
+            return and_(open_due, Finding.due_at < now_naive)
+        if state == "due_soon":
+            return and_(open_due, Finding.due_at >= now_naive, Finding.due_at <= due_soon_cutoff)
+        return and_(open_due, Finding.due_at > due_soon_cutoff)
+
+    sla_states: List[str] = []
+    for item in _split_values(sla):
+        state = item.lower()
+        if state not in SLA_STATES:
+            raise TriageValidationError(["sla must be one of: " + ", ".join(SLA_STATES)])
+        if state not in sla_states:
+            sla_states.append(state)
+    if sla_states:
+        query = query.filter(or_(*[_sla_condition(state) for state in sla_states]))
+    if str(overdue or "").strip().lower() in {"1", "true", "yes", "on"}:
+        query = query.filter(_sla_condition("overdue"))
     return query
 
 
@@ -340,12 +495,14 @@ def apply_finding_triage(
     *,
     actor: Any = None,
     now: Optional[datetime] = None,
+    commit: bool = True,
 ) -> Dict[str, Any]:
     """Validate and store a triage update, returning the change set.
 
     The caller is responsible for writing the audit event (see
     ``record_triage_audit``) so the API can commit the finding and audit entry
-    through the same request flow.
+    through the same request flow. Pass ``commit=False`` to stage several
+    findings and commit them together (used by bulk triage).
     """
     updates = parse_triage_payload(payload)
     changes: Dict[str, Dict[str, Any]] = {}
@@ -356,6 +513,11 @@ def apply_finding_triage(
         if field == "status":
             previous = normalize_finding_status(previous)
         new_value = updates[field]
+        if field == "due_at":
+            if _as_utc(previous) == _as_utc(new_value):
+                continue
+            changes[field] = {"from": previous, "to": new_value}
+            continue
         if previous != new_value:
             changes[field] = {"from": previous, "to": new_value}
     if not changes:
@@ -375,7 +537,8 @@ def apply_finding_triage(
     finding.triaged_by = _actor_name(actor)
     finding.updated_at = triage_time.replace(tzinfo=None)
     db.session.add(finding)
-    db.session.commit()
+    if commit:
+        db.session.commit()
     return {
         "changed": True,
         "changes": changes,
@@ -397,6 +560,11 @@ def _audit_changes(changes: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
                 "to_length": len(after or ""),
                 "preview": (after or "")[:200],
             }
+        elif field == "due_at":
+            recorded[field] = {
+                "from": _rfc3339(change.get("from")),
+                "to": _rfc3339(change.get("to")),
+            }
         else:
             recorded[field] = {"from": change.get("from"), "to": change.get("to")}
     return recorded
@@ -408,6 +576,7 @@ def record_triage_audit(
     *,
     case_key: Optional[str] = None,
     actor: Any = None,
+    extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Write ``finding.triage_updated`` for a successful triage change."""
     if not result or not result.get("changed"):
@@ -416,6 +585,22 @@ def record_triage_audit(
     actor_sub = _actor_name(actor)
     actor_email = getattr(actor, "email", None) if not isinstance(actor, str) else None
     tenant_id = getattr(actor, "tenant_id", None) if not isinstance(actor, str) else None
+    metadata: Dict[str, Any] = {}
+    if extra_metadata:
+        metadata.update(extra_metadata)
+    metadata.update(
+        {
+            "finding_id": finding.id,
+            "case_id": finding.case_id,
+            "case_key": case_key,
+            "status": normalize_finding_status(finding.status),
+            "assignee": finding.assignee,
+            "due_at": _rfc3339(finding.due_at),
+            "sla_state": _sla_state(status=finding.status, due_at=finding.due_at),
+            "updated_fields": list(result.get("updated_fields") or []),
+            "changes": _audit_changes(changes),
+        }
+    )
     return audit_log(
         _AUDIT_ACTION,
         "succeeded",
@@ -424,13 +609,133 @@ def record_triage_audit(
         tenant_id=tenant_id or finding.tenant_id,
         resource_type="finding",
         resource_id=finding.id,
-        metadata={
-            "finding_id": finding.id,
-            "case_id": finding.case_id,
-            "case_key": case_key,
-            "status": normalize_finding_status(finding.status),
-            "assignee": finding.assignee,
-            "updated_fields": list(result.get("updated_fields") or []),
-            "changes": _audit_changes(changes),
-        },
+        metadata=metadata,
     )
+
+
+# ---------------------------------------------------------------------------
+# Bulk triage
+# ---------------------------------------------------------------------------
+
+
+def _parse_finding_id(value: Any) -> int:
+    if isinstance(value, bool):
+        raise TriageValidationError(["ids must contain positive integer finding ids"])
+    if isinstance(value, int):
+        finding_id = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        finding_id = int(value.strip())
+    else:
+        raise TriageValidationError(["ids must contain positive integer finding ids"])
+    if finding_id <= 0:
+        raise TriageValidationError(["ids must contain positive integer finding ids"])
+    return finding_id
+
+
+def parse_bulk_ids(value: Any) -> List[int]:
+    """Validate the ``ids`` array for bulk triage, preserving request order."""
+    if not isinstance(value, (list, tuple)):
+        raise TriageValidationError(["ids must be an array of finding ids"])
+    if not value:
+        raise TriageValidationError(["ids must contain at least one finding id"])
+    if len(value) > MAX_BULK_FINDINGS:
+        raise TriageValidationError([f"ids must contain at most {MAX_BULK_FINDINGS} findings"])
+    ids: List[int] = []
+    for raw in value:
+        finding_id = _parse_finding_id(raw)
+        if finding_id in ids:
+            raise TriageValidationError(["ids must not contain duplicates"])
+        ids.append(finding_id)
+    return ids
+
+
+def parse_bulk_triage_payload(payload: Any) -> Dict[str, Any]:
+    """Validate ``{"ids": [...], "updates": {...}}`` for bulk triage."""
+    if not isinstance(payload, dict):
+        raise TriageValidationError(["request body must be a JSON object"])
+    unknown = sorted(set(payload) - _BULK_ALLOWED_KEYS)
+    if unknown:
+        raise TriageValidationError(["unknown field(s): " + ", ".join(unknown)])
+    if "ids" not in payload:
+        raise TriageValidationError(["ids is required"])
+    if "updates" not in payload:
+        raise TriageValidationError(["updates is required"])
+    return {
+        "ids": parse_bulk_ids(payload.get("ids")),
+        "updates": parse_triage_payload(payload.get("updates")),
+    }
+
+
+def apply_finding_bulk_triage(
+    findings: Iterable[Finding],
+    payload: Any,
+    *,
+    actor: Any = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Apply one validated triage payload to the requested findings.
+
+    ``findings`` must contain every id listed in ``payload["ids"]``; access
+    control stays with the caller so the service never widens visibility.
+    Finding updates are staged and committed in one transaction, then one
+    audit event per changed finding is written with bulk metadata.
+    """
+    parsed = parse_bulk_triage_payload(payload)
+    ids: List[int] = parsed["ids"]
+    updates: Dict[str, Any] = parsed["updates"]
+    raw_updates = payload.get("updates") if isinstance(payload, dict) else None
+    by_id = {finding.id: finding for finding in findings}
+    missing = [finding_id for finding_id in ids if finding_id not in by_id]
+    if missing:
+        raise TriageValidationError(
+            ["finding(s) not provided for bulk update: " + ", ".join(str(item) for item in missing)]
+        )
+    ordered = [by_id[finding_id] for finding_id in ids]
+    triage_time = _as_utc(now) or datetime.now(timezone.utc)
+    results: List[Dict[str, Any]] = []
+    changed: List[Finding] = []
+    for finding in ordered:
+        result = apply_finding_triage(
+            finding, raw_updates, actor=actor, now=triage_time, commit=False
+        )
+        results.append(result)
+        if result["changed"]:
+            changed.append(finding)
+    try:
+        if changed:
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+
+    case_ids = {finding.case_id for finding in changed if finding.case_id}
+    case_keys: Dict[int, str] = {}
+    if case_ids:
+        case_keys = {
+            row[0]: row[1]
+            for row in db.session.query(Case.id, Case.case_key).filter(Case.id.in_(case_ids)).all()
+        }
+    bulk_metadata = {"bulk": True, "bulk_size": len(ordered), "bulk_requested_ids": ids}
+    items: List[Dict[str, Any]] = []
+    for finding, result in zip(ordered, results):
+        summary = finding_summary(finding)
+        summary["case_key"] = case_keys.get(finding.case_id)
+        summary["changed"] = result["changed"]
+        summary["updated_fields"] = result["updated_fields"]
+        items.append(summary)
+        if result["changed"]:
+            record_triage_audit(
+                finding,
+                result,
+                case_key=case_keys.get(finding.case_id),
+                actor=actor,
+                extra_metadata=bulk_metadata,
+            )
+    return {
+        "requested": len(ordered),
+        "updated": len(changed),
+        "unchanged": len(ordered) - len(changed),
+        "updated_ids": [finding.id for finding in changed],
+        "updated_fields": sorted(updates),
+        "results": items,
+    }

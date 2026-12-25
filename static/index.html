@@ -75,7 +75,7 @@
         <button @click="page='memory-triage'" :class="navClass('memory-triage')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
           💾 Memory Triage
         </button>
-        <button @click="page='ingest'" :class="navClass('ingest')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
+        <button @click="openIngest()" :class="navClass('ingest')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
           🛰️ VQL Ingest
         </button>
         <button @click="page='history'" :class="navClass('history')" class="w-full text-left px-3 py-2 rounded-lg text-sm transition">
@@ -217,24 +217,89 @@
                 </span>
                 <span>assigned: <span class="text-gray-200">{{ selectedCase.finding_triage.assigned }}</span></span>
                 <span>remediation: <span class="text-gray-200">{{ selectedCase.finding_triage.with_remediation }}</span></span>
+                <span v-if="selectedCase.finding_triage.sla">overdue: <span :class="selectedCase.finding_triage.sla.overdue ? 'text-rose-300' : 'text-gray-200'">{{ selectedCase.finding_triage.sla.overdue }}</span></span>
+                <span v-if="selectedCase.finding_triage.sla">due soon: <span class="text-gray-200">{{ selectedCase.finding_triage.sla.due_soon }}</span></span>
+                <span v-if="selectedCase.finding_triage.sla">unassigned overdue: <span class="text-gray-200">{{ selectedCase.finding_triage.sla.unassigned_overdue }}</span></span>
+              </div>
+              <div class="flex items-center justify-between gap-2 px-1">
+                <label class="flex items-center gap-2 text-xs text-gray-400">
+                  <input type="checkbox" :checked="allFindingsSelected" @change="toggleAllFindings" class="accent-cyan-500">
+                  Select all findings
+                </label>
+                <span v-if="selectedFindingIds.length" class="text-[11px] text-cyan-300">{{ selectedFindingIds.length }} selected</span>
+              </div>
+              <div v-if="selectedFindingIds.length" class="p-3 bg-cyan-950/20 border border-cyan-800/40 rounded-lg space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs text-cyan-300">Bulk triage {{ selectedFindingIds.length }} finding(s)</span>
+                  <button @click="clearFindingSelection" class="text-[11px] text-gray-400 hover:text-gray-200">Clear selection</button>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  <label class="text-[11px] text-gray-500">Status
+                    <select v-model="bulkDraft.status"
+                      class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
+                      <option value="">— no change —</option>
+                      <option v-for="status in findingStatuses" :key="status" :value="status">{{ status.replace('_', ' ') }}</option>
+                    </select>
+                  </label>
+                  <label class="text-[11px] text-gray-500">Assignee
+                    <input v-model="bulkDraft.assignee" placeholder="leave blank to keep"
+                      class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                  </label>
+                  <label class="text-[11px] text-gray-500">Due (SLA)
+                    <input type="datetime-local" step="1" v-model="bulkDraft.due_at"
+                      class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
+                  </label>
+                </div>
+                <details class="text-[11px] text-gray-500">
+                  <summary class="cursor-pointer">Triage note / remediation (optional)</summary>
+                  <div class="grid grid-cols-1 md:grid-cols-2 gap-2 mt-2">
+                    <label class="text-[11px] text-gray-500">Remediation
+                      <input v-model="bulkDraft.remediation" placeholder="Recommended fix or next action"
+                        class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                    </label>
+                    <label class="text-[11px] text-gray-500">Triage note
+                      <input v-model="bulkDraft.note" placeholder="Why this bulk status?"
+                        class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                    </label>
+                  </div>
+                </details>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button @click="applyBulkTriage" :disabled="bulkSaving"
+                    class="text-xs px-3 py-1.5 rounded-lg bg-cyan-900/40 border border-cyan-700/40 text-cyan-300 hover:bg-cyan-900/60 disabled:opacity-50">
+                    {{ bulkSaving ? 'Applying...' : 'Apply to selected' }}
+                  </button>
+                  <button @click="applyBulkClearDue" :disabled="bulkSaving"
+                    class="text-xs px-3 py-1.5 rounded-lg bg-gray-800 border border-gray-700 text-gray-300 hover:bg-gray-700 disabled:opacity-50">
+                    Clear due date
+                  </button>
+                </div>
               </div>
               <div v-if="triageError" class="p-2 bg-red-900/40 border border-red-800 rounded-lg text-red-300 text-xs">{{ triageError }}</div>
+              <div v-if="bulkMessage" class="p-2 bg-emerald-900/30 border border-emerald-800/40 rounded-lg text-emerald-300 text-xs">{{ bulkMessage }}</div>
               <div v-for="f in selectedCase.findings" :key="f.id" class="p-3 bg-gray-900/40 border border-gray-800 rounded-lg text-sm">
                 <div class="flex justify-between gap-2">
-                  <span class="font-medium">{{ f.title }}</span>
+                  <div class="flex items-start gap-2 min-w-0">
+                    <input type="checkbox" :value="f.id" v-model="selectedFindingIds" class="mt-1 accent-cyan-500">
+                    <span class="font-medium">{{ f.title }}</span>
+                  </div>
                   <div class="flex items-center gap-2 shrink-0">
+                    <span v-if="f.sla && f.sla.state !== 'none'" :class="slaClass(f.sla.state)" class="text-[11px] px-2 py-0.5 rounded border border-gray-700">{{ f.sla.state.replace('_', ' ') }}</span>
                     <span class="text-xs text-gray-400">{{ f.severity }}</span>
                     <span :class="statusClass(f.status)" class="text-[11px] px-2 py-0.5 rounded border">{{ (f.status || 'open').replace('_', ' ') }}</span>
                   </div>
                 </div>
                 <p class="text-[11px] text-gray-500 mt-1">{{ f.source_type }} · {{ f.category || 'detection' }} · {{ f.indicator || 'no indicator' }}</p>
+                <p v-if="f.due_at" class="text-[11px] text-gray-500 mt-1">
+                  Due: {{ formatDateTime(f.due_at) }}
+                  <span v-if="f.sla"> · SLA: <span :class="slaClass(f.sla.state)">{{ f.sla.state.replace('_', ' ') }}</span></span>
+                </p>
                 <p v-if="f.assignee || f.remediation" class="text-[11px] text-gray-500 mt-1">
                   <span v-if="f.assignee">Assignee: {{ f.assignee }}</span>
                   <span v-if="f.assignee && f.remediation"> · </span>
                   <span v-if="f.remediation">Remediation recorded</span>
                 </p>
                 <template v-if="triageDrafts[f.id]">
-                  <div class="grid grid-cols-1 md:grid-cols-2 gap-2 mt-3">
+                  <div class="grid grid-cols-1 md:grid-cols-3 gap-2 mt-3">
                     <label class="text-[11px] text-gray-500">Status
                       <select v-model="triageDrafts[f.id].status"
                         class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
@@ -244,6 +309,10 @@
                     <label class="text-[11px] text-gray-500">Assignee
                       <input v-model="triageDrafts[f.id].assignee" placeholder="username or email"
                         class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                    </label>
+                    <label class="text-[11px] text-gray-500">Due (SLA)
+                      <input type="datetime-local" step="1" v-model="triageDrafts[f.id].due_at"
+                        class="mt-1 w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
                     </label>
                   </div>
                   <label class="block text-[11px] text-gray-500 mt-2">Remediation
@@ -339,6 +408,101 @@
             </div>
           </div>
         </div>
+
+        <!-- Velociraptor live API bridge -->
+        <div class="mt-6 p-5 bg-gray-900/60 border border-gray-800 rounded-xl space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-semibold">Live API bridge <span class="text-xs font-normal text-gray-500">· gRPC + mTLS through the Velociraptor CLI</span></h3>
+            <span :class="liveStatus?.ready ? 'text-emerald-400' : 'text-amber-400'" class="text-xs">
+              {{ liveStatus ? (liveStatus.ready ? 'ready' : 'not configured') : 'checking readiness…' }}
+            </span>
+          </div>
+          <p v-if="liveStatus && !liveStatus.ready" class="text-xs text-amber-300">
+            Set <code class="text-gray-300">FORENSIS_VELOCIRAPTOR_BIN</code> and <code class="text-gray-300">FORENSIS_VELOCIRAPTOR_API_CONFIG</code> on the Forensis host, then reload this page. Live actions require an admin account.
+          </p>
+          <p v-if="liveStatus?.ready && user && user.roles && !user.roles.includes('admin') && !user.roles.includes('super_admin')" class="text-xs text-amber-300">
+            Live query, hunt and hunt-results actions require the admin role.
+          </p>
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <form @submit.prevent="submitLiveQuery" class="space-y-2">
+              <h4 class="text-sm font-medium text-gray-300">Live VQL query</h4>
+              <textarea v-model="liveForm.vql" rows="3" placeholder="SELECT * FROM info()"
+                class="w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs font-mono text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none"></textarea>
+              <div class="grid grid-cols-2 gap-2">
+                <input v-model="liveForm.artifact" placeholder="Artifact / label"
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                <input v-model="liveForm.client" placeholder="Client / host"
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <select v-model="liveForm.case_id"
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
+                  <option value="">Create a new case</option>
+                  <option v-for="c in cases" :key="c.id" :value="String(c.id)">{{ c.case_key }}</option>
+                </select>
+                <input v-model="liveForm.env" placeholder='Env JSON, e.g. {"Host":"WS-042"}'
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              </div>
+              <input v-model="liveForm.title" placeholder="New case title (optional)"
+                class="w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              <button type="submit" :disabled="liveBusy === 'query'"
+                class="w-full p-2 bg-cyan-900/40 border border-cyan-700/40 rounded-lg text-xs text-cyan-300 hover:bg-cyan-900/60 disabled:opacity-50">
+                {{ liveBusy === 'query' ? 'Running query…' : 'Run live query' }}
+              </button>
+            </form>
+            <form @submit.prevent="submitLiveHunt" class="space-y-2">
+              <h4 class="text-sm font-medium text-gray-300">Create hunt</h4>
+              <input v-model="liveHunt.artifacts" placeholder="Windows.System.Pslist, Generic.Client.Info"
+                class="w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              <input v-model="liveHunt.description" placeholder="Hunt description"
+                class="w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              <div class="grid grid-cols-2 gap-2">
+                <select v-model="liveHunt.case_id"
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
+                  <option value="">No case timeline</option>
+                  <option v-for="c in cases" :key="c.id" :value="String(c.id)">{{ c.case_key }}</option>
+                </select>
+                <input v-model="liveHunt.expires_hours" type="number" min="1" max="720" placeholder="Expires (hours)"
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              </div>
+              <label class="flex items-center gap-2 text-xs text-gray-400">
+                <input type="checkbox" v-model="liveHunt.pause" class="accent-cyan-500">
+                Create paused (recommended; start it in Velociraptor)
+              </label>
+              <button type="submit" :disabled="liveBusy === 'hunt'"
+                class="w-full p-2 bg-cyan-900/40 border border-cyan-700/40 rounded-lg text-xs text-cyan-300 hover:bg-cyan-900/60 disabled:opacity-50">
+                {{ liveBusy === 'hunt' ? 'Creating hunt…' : 'Create hunt' }}
+              </button>
+            </form>
+            <form @submit.prevent="submitLiveHuntResults" class="space-y-2">
+              <h4 class="text-sm font-medium text-gray-300">Fetch hunt results</h4>
+              <input v-model="liveResults.hunt_id" placeholder="Hunt id, e.g. H.ABC123DEF"
+                class="w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              <div class="grid grid-cols-2 gap-2">
+                <input v-model="liveResults.artifact" placeholder="Artifact (optional)"
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+                <input v-model="liveResults.source" placeholder="Source (optional)"
+                  class="p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              </div>
+              <select v-model="liveResults.case_id"
+                class="w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 focus:border-cyan-500 outline-none">
+                <option value="">Create a new case</option>
+                <option v-for="c in cases" :key="c.id" :value="String(c.id)">{{ c.case_key }}</option>
+              </select>
+              <input v-model="liveResults.title" placeholder="New case title (optional)"
+                class="w-full p-2 bg-gray-800 border border-gray-700 rounded-lg text-xs text-gray-200 placeholder-gray-600 focus:border-cyan-500 outline-none">
+              <button type="submit" :disabled="liveBusy === 'hunt-results'"
+                class="w-full p-2 bg-cyan-900/40 border border-cyan-700/40 rounded-lg text-xs text-cyan-300 hover:bg-cyan-900/60 disabled:opacity-50">
+                {{ liveBusy === 'hunt-results' ? 'Fetching results…' : 'Fetch hunt results' }}
+              </button>
+            </form>
+          </div>
+          <p v-if="liveError" class="p-2 bg-red-900/40 border border-red-800 rounded-lg text-red-300 text-xs">{{ liveError }}</p>
+          <div v-if="liveResult" class="p-3 bg-emerald-900/20 border border-emerald-800/40 rounded-lg text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+            <span>{{ liveResultSummary }}</span>
+            <button v-if="liveResult.case && liveResult.case.id" @click="openLiveResultCase" class="text-cyan-300 hover:underline">Open case workspace</button>
+          </div>
+        </div>
       </div>
 
       <!-- Analyzer Pages -->
@@ -383,11 +547,39 @@ createApp({
     const triageDrafts = ref({});
     const triageError = ref('');
     const savingFinding = ref(null);
+    const selectedFindingIds = ref([]);
+    const bulkDraft = reactive({ status: '', assignee: '', due_at: '', remediation: '', note: '' });
+    const bulkSaving = ref(false);
+    const bulkMessage = ref('');
+    const allFindingsSelected = computed(() => {
+      const findings = selectedCase.value?.findings || [];
+      return findings.length > 0 && selectedFindingIds.value.length === findings.length;
+    });
     const ingestForm = reactive({ case_id: '', artifact: '', client: '', title: '', format: '', content: '' });
     const ingestFileInput = ref(null);
     const ingestResult = ref(null);
     const ingestError = ref('');
     const ingesting = ref(false);
+    const liveStatus = ref(null);
+    const liveForm = reactive({ vql: '', artifact: '', client: '', title: '', env: '', case_id: '' });
+    const liveHunt = reactive({ artifacts: '', description: '', case_id: '', expires_hours: 24, pause: true });
+    const liveResults = reactive({ hunt_id: '', artifact: '', source: '', case_id: '', title: '' });
+    const liveError = ref('');
+    const liveBusy = ref('');
+    const liveResult = ref(null);
+    const liveResultSummary = computed(() => {
+      const result = liveResult.value;
+      if (!result) return '';
+      if (result.kind === 'hunt') {
+        const hunt = result.hunt || {};
+        const state = hunt.paused ? 'paused — start it in Velociraptor' : 'running';
+        return 'Hunt ' + (hunt.hunt_id || '?') + ' created (' + state + ') · ' + (hunt.artifacts || []).join(', ');
+      }
+      const caseInfo = result.case || {};
+      const prefix = caseInfo.case_key || 'case';
+      const title = caseInfo.title ? ' · ' + caseInfo.title : '';
+      return prefix + ': ' + result.rows + ' rows · ' + result.findings + ' findings' + title;
+    });
 
     async function api(path, opts = {}) {
       const res = await fetch(path, { credentials: 'same-origin', ...opts });
@@ -466,6 +658,8 @@ createApp({
           assignee: finding.assignee || '',
           remediation: finding.remediation || '',
           note: finding.triage_note || '',
+          due_at: toLocalInput(finding.due_at),
+          due_at_original: finding.due_at || null,
         };
       }
       triageDrafts.value = drafts;
@@ -477,6 +671,11 @@ createApp({
       timeline.value = { items: [], total: 0 };
       evidence.value = null;
       triageError.value = '';
+      if (!keepTab) {
+        selectedFindingIds.value = [];
+        bulkMessage.value = '';
+        resetBulkDraft();
+      }
       try {
         const [detail, timelineData, evidenceData] = await Promise.all([
           api('/api/v1/cases/' + id),
@@ -506,6 +705,9 @@ createApp({
             assignee: draft.assignee,
             remediation: draft.remediation,
             note: draft.note,
+            due_at: draft.due_at === toLocalInput(draft.due_at_original)
+              ? (draft.due_at_original || null)
+              : fromLocalInput(draft.due_at),
           }),
         });
         const caseId = selectedCase.value.case.id;
@@ -516,6 +718,107 @@ createApp({
         triageError.value = e.message || 'Failed to save triage';
       }
       savingFinding.value = null;
+    }
+
+    function resetBulkDraft() {
+      Object.assign(bulkDraft, { status: '', assignee: '', due_at: '', remediation: '', note: '' });
+    }
+
+    function clearFindingSelection() {
+      selectedFindingIds.value = [];
+    }
+
+    function toggleAllFindings(event) {
+      if (event.target.checked) {
+        selectedFindingIds.value = (selectedCase.value?.findings || []).map(f => f.id);
+      } else {
+        selectedFindingIds.value = [];
+      }
+    }
+
+    function buildBulkUpdates() {
+      const updates = {};
+      if (bulkDraft.status) updates.status = bulkDraft.status;
+      if (bulkDraft.assignee.trim()) updates.assignee = bulkDraft.assignee.trim();
+      if (bulkDraft.due_at) updates.due_at = fromLocalInput(bulkDraft.due_at);
+      if (bulkDraft.remediation.trim()) updates.remediation = bulkDraft.remediation.trim();
+      if (bulkDraft.note.trim()) updates.note = bulkDraft.note.trim();
+      return updates;
+    }
+
+    async function submitBulkTriage(updates, successMessage) {
+      bulkSaving.value = true;
+      triageError.value = '';
+      bulkMessage.value = '';
+      try {
+        const result = await api('/api/v1/findings/bulk-triage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: selectedFindingIds.value, updates }),
+        });
+        resetBulkDraft();
+        selectedFindingIds.value = [];
+        const caseId = selectedCase.value.case.id;
+        await openCase(caseId, true);
+        caseTab.value = 'findings';
+        await loadCases();
+        bulkMessage.value = successMessage(result);
+      } catch (e) {
+        triageError.value = e.message || 'Bulk triage failed';
+      }
+      bulkSaving.value = false;
+    }
+
+    async function applyBulkTriage() {
+      if (!selectedFindingIds.value.length) return;
+      const updates = buildBulkUpdates();
+      if (!Object.keys(updates).length) {
+        triageError.value = 'Choose at least one bulk change before applying.';
+        return;
+      }
+      await submitBulkTriage(
+        updates,
+        (result) => `Updated ${result.updated} finding(s)` + (result.unchanged ? `, ${result.unchanged} unchanged` : '') + '.'
+      );
+    }
+
+    async function applyBulkClearDue() {
+      if (!selectedFindingIds.value.length) return;
+      await submitBulkTriage(
+        { due_at: '' },
+        (result) => `Cleared due date on ${result.updated} finding(s)` + (result.unchanged ? `, ${result.unchanged} already had none` : '') + '.'
+      );
+    }
+
+    function toLocalInput(value) {
+      if (!value) return '';
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return '';
+      const pad = (part) => String(part).padStart(2, '0');
+      return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+        + 'T' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+    }
+
+    function fromLocalInput(value) {
+      if (!value) return null;
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return null;
+      return date.toISOString();
+    }
+
+    function formatDateTime(value) {
+      if (!value) return '';
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return value;
+      return date.toLocaleString();
+    }
+
+    function slaClass(state) {
+      if (state === 'overdue') return 'text-rose-300';
+      if (state === 'due_soon') return 'text-amber-300';
+      if (state === 'on_track') return 'text-cyan-300';
+      if (state === 'closed') return 'text-emerald-300';
+      return 'text-gray-500';
     }
 
     function statusClass(status) {
@@ -574,6 +877,115 @@ createApp({
       await openCase(caseId);
     }
 
+    async function openIngest() {
+      page.value = 'ingest';
+      liveError.value = '';
+      await loadLiveStatus();
+    }
+
+    async function loadLiveStatus() {
+      try {
+        liveStatus.value = await api('/api/v1/integrations/velociraptor/live/status');
+      } catch {
+        liveStatus.value = null;
+      }
+    }
+
+    function parseLiveEnv(raw) {
+      const text = (raw || '').trim();
+      if (!text) return {};
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error('Env must be valid JSON object text');
+      }
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+        throw new Error('Env must be a JSON object');
+      }
+      return parsed;
+    }
+
+    function liveCaseId(form) {
+      return form.case_id ? Number(form.case_id) : null;
+    }
+
+    async function runLiveAction(kind, url, payload) {
+      liveBusy.value = kind;
+      liveError.value = '';
+      liveResult.value = null;
+      try {
+        const result = await api(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        liveResult.value = { kind, ...result };
+        await loadCases();
+        await loadLiveStatus();
+      } catch (e) {
+        liveError.value = e.message || 'Live Velociraptor request failed';
+      }
+      liveBusy.value = '';
+    }
+
+    async function submitLiveQuery() {
+      let env;
+      try {
+        env = parseLiveEnv(liveForm.env);
+      } catch (e) {
+        liveError.value = e.message;
+        return;
+      }
+      const payload = { vql: liveForm.vql, env };
+      for (const key of ['artifact', 'client', 'title']) {
+        if ((liveForm[key] || '').trim()) payload[key] = liveForm[key].trim();
+      }
+      const caseId = liveCaseId(liveForm);
+      if (caseId) payload.case_id = caseId;
+      await runLiveAction('query', '/api/v1/integrations/velociraptor/live/query', payload);
+    }
+
+    async function submitLiveHunt() {
+      const artifacts = (liveHunt.artifacts || '').split(',').map(item => item.trim()).filter(Boolean);
+      if (!artifacts.length) {
+        liveError.value = 'At least one artifact is required.';
+        return;
+      }
+      const payload = {
+        artifacts,
+        description: (liveHunt.description || '').trim(),
+        pause: !!liveHunt.pause,
+        expires_hours: Number(liveHunt.expires_hours) || 24,
+      };
+      const caseId = liveCaseId(liveHunt);
+      if (caseId) payload.case_id = caseId;
+      await runLiveAction('hunt', '/api/v1/integrations/velociraptor/live/hunts', payload);
+    }
+
+    async function submitLiveHuntResults() {
+      const huntId = (liveResults.hunt_id || '').trim();
+      if (!huntId) {
+        liveError.value = 'Hunt id is required.';
+        return;
+      }
+      const payload = { hunt_id: huntId };
+      for (const key of ['artifact', 'source', 'title']) {
+        if ((liveResults[key] || '').trim()) payload[key] = liveResults[key].trim();
+      }
+      const caseId = liveCaseId(liveResults);
+      if (caseId) payload.case_id = caseId;
+      await runLiveAction('hunt-results', '/api/v1/integrations/velociraptor/live/hunt-results', payload);
+    }
+
+    async function openLiveResultCase() {
+      const caseId = liveResult.value?.case?.id;
+      if (!caseId) return;
+      page.value = 'cases';
+      await loadCases();
+      await openCase(caseId);
+    }
+
     function navClass(p) {
       return page.value === p
         ? 'bg-cyan-900/30 text-cyan-300 border border-cyan-700/30'
@@ -596,8 +1008,14 @@ createApp({
       timeline, evidence, caseTab, loginForm, login, logout, loadDashboard, loadHistory,
       loadCases, openCases, openCase, navClass,
       findingStatuses, triageDrafts, triageError, savingFinding, saveTriage, statusClass,
+      selectedFindingIds, bulkDraft, bulkSaving, bulkMessage, allFindingsSelected,
+      clearFindingSelection, toggleAllFindings, applyBulkTriage, applyBulkClearDue,
+      slaClass, formatDateTime,
       ingestForm, ingestFileInput, ingestResult, ingestError, ingesting,
       onIngestFile, submitIngest, openIngestResult,
+      liveStatus, liveForm, liveHunt, liveResults, liveError, liveBusy, liveResult,
+      liveResultSummary, openIngest, submitLiveQuery, submitLiveHunt, submitLiveHuntResults,
+      openLiveResultCase,
     };
   }
 }).mount('#app');
