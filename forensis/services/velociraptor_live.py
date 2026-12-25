@@ -662,7 +662,13 @@ def run_live_query(
     # and --env flags). Passing ``executable=`` explicitly keeps the trusted
     # program path separate from the data arguments and makes that boundary
     # visible to static analysis.
-    executable = args[0]
+    executable = _resolve_binary(config.binary)
+    if executable is None:
+        raise VqlLiveError(
+            "Velociraptor binary is not available",
+            code="velociraptor_unavailable",
+            status_code=503,
+        )
     effective_timeout = config.timeout_seconds if timeout_seconds is None else timeout_seconds
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="forensis-velociraptor-") as workdir:
