@@ -42,6 +42,7 @@ Core normalized entities (internal ECS-style schema version `forensis-ecs-0.1`):
 - `AnalysisJob`
 - `Finding`
 - `RuleMatch`
+- `RuleDraft` (proposed YARA/Sigma rules attached to a case, separate from rule matches)
 - `TimelineEvent`
 
 These entities are persisted and linked per investigation to support reliable cross-source correlation and case-level auditability.
@@ -144,12 +145,13 @@ These entities are persisted and linked per investigation to support reliable cr
 - Triage fields flow into the case timeline, case detail and the `security-findings` export (status, remediation, `updated_at`, assignee/due date/triage attributes).
 - Findings tab in the Cases workspace has inline status, assignee, due date, remediation and note controls plus checkbox-driven bulk triage and SLA counters.
 
-### 12. Velociraptor VQL Ingestion and ThreatDock Handoff
+### 12. Velociraptor VQL Ingestion, ThreatDock Handoff and Malware Package Ingestion
 - Import Velociraptor VQL results as JSON, JSONL/NDJSON or CSV through `POST /api/v1/integrations/velociraptor/ingest` or `scripts/ingest_velociraptor.py`.
 - Run live Velociraptor API operations through the official CLI API client (gRPC + mTLS): ad-hoc VQL query, hunt creation and hunt-result ingestion via `POST /api/v1/integrations/velociraptor/live/{query,hunts,hunt-results}` or `scripts/velociraptor_live.py`.
 - The file adapter creates/reuses a case, stores the raw payload as a SHA-256-verified artifact, records a completed analysis job, turns suspicious rows into findings and adds a bounded row timeline.
 - Strict validation and limits: UTF-8 only, 5 MiB payload cap, 5,000 rows, 200 columns, bounded field/row storage and clear 400/413 errors (no silent truncation of rows).
 - `POST /api/v1/integrations/threatdock/handoff` receives ThreatDock `threatdock.case.handoff` envelopes (bearer token), validates the `security-findings` v0.1 bundle and imports it as a triageable case with the original envelope stored as evidence.
+- `POST /api/v1/integrations/malware-package/ingest` (or `scripts/ingest_malware_package.py`) ingests a FLARE VM `malware.analysis.package` v1.0: idempotent case by `case_key`, three hashed artifacts, sample/TTP/YARA findings, timeline events, YARA/Sigma `RuleDraft` rows and a Markdown case report.
 - VQL Ingest page in the SPA for uploading/pasting results and choosing an existing or new case.
 
 ## Stack
@@ -322,6 +324,8 @@ Additional APIs:
 - `/api/v1/findings`, `/api/v1/findings/<id>`, `/api/v1/findings/<id>/history`, `PATCH /api/v1/findings/<id>` (triage lifecycle)
 - `POST /api/v1/integrations/velociraptor/ingest` (VQL results import)
 - `POST /api/v1/integrations/threatdock/handoff` (ThreatDock case-handoff receiver, bearer token)
+- `POST /api/v1/integrations/malware-package/ingest` (FLARE VM malware analysis package receiver; bearer token or editor/admin session)
+- `GET /api/v1/cases/<id>/rule-drafts`, `GET /api/v1/cases/<id>/report` (rule drafts and rendered DFIR case report)
 
 ## Case Investigation and Evidence Export
 
@@ -336,6 +340,8 @@ own cases, super-admins see all tenants):
 | `GET /api/v1/cases/<id>` | Case detail: artifacts, jobs, findings, rule matches and workspace links |
 | `GET /api/v1/cases/<id>/timeline` | Unified timeline across log, network, memory, artifact and rule sources |
 | `GET /api/v1/cases/<id>/evidence` | Artifact chain of custody with live SHA-256 verification |
+| `GET /api/v1/cases/<id>/rule-drafts` | YARA/Sigma rule drafts attached to the case (content included) |
+| `GET /api/v1/cases/<id>/report` | Rendered DFIR case report as JSON (`?format=markdown` for a `.md` download) |
 | `GET /api/v1/cases/<id>/export/security-findings` | Download a `security-findings` v0.1 bundle |
 
 ### Unified timeline
@@ -1005,6 +1011,104 @@ the raw finding/artifact but are not materialised as separate rows because
 Forensis has no `Evidence` table; duplicate delivery is rejected by `case_key`
 rather than merged; owner assignment requires `FORENSIS_HANDOFF_OWNER`.
 
+## Malware Analysis Package Ingestion (flare-vm-mcp → Forensis)
+
+The private `flare-vm-mcp` repository runs the malware analysis on an isolated
+FLARE VM and builds a `malware.analysis.package` v1.0 document: sample hashes,
+normalized IOCs and detection indicators, ATT&CK techniques, existing YARA
+matches, **draft YARA and Sigma rules**, a summary and a Markdown report. This
+receiver turns that package into a triageable case.
+
+```bash
+# HTTP receiver (machine token)
+curl -X POST https://forensis.example/api/v1/integrations/malware-package/ingest \
+  -H "Authorization: Bearer $FORENSIS_MALWARE_PACKAGE_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data @malware_package.json
+
+# offline CLI on the Forensis host
+python scripts/ingest_malware_package.py --file malware_package.json --owner analyst
+
+# attach to an existing triage/workspace case instead of creating one
+python scripts/ingest_malware_package.py --file malware_package.json --case-key CASE-20261225-A1B2C3
+```
+
+### Configuration
+
+| Environment / app config | Default | Purpose |
+| --- | --- | --- |
+| `FORENSIS_MALWARE_PACKAGE_TOKEN` | unset | Shared bearer token for the automated pipeline. When set, the ingest route requires `Authorization: Bearer <token>`; when unset it accepts an authenticated editor/admin session. |
+| `FORENSIS_MALWARE_PACKAGE_TENANT_ID` | `default` | Tenant that owns token-authenticated package cases |
+| `FORENSIS_MALWARE_PACKAGE_OWNER` | unset | Existing Forensis username in that tenant that owns auto-created cases |
+
+### Validation and limits
+
+The package is validated before anything is written: `kind`, `schema_version`,
+`source`, `case_key`, `sample`/`hashes` digest agreement, `summary` enums,
+`iocs`/`indicators`/`ttps` shape, unknown fields, `report_markdown`, provenance,
+and the rule drafts. YARA drafts are compiled with `yara-python` and Sigma
+drafts are parsed with `yaml.safe_load`; a malformed draft rejects the whole
+package with `400 invalid_package` and a `details` list. Limits: 2 MiB body,
+500 IOCs, 600 indicators, 60 TTPs, 30 YARA matches, 4 YARA drafts, 20 Sigma
+drafts, 60 imports, 100 findings per package (`413 payload_too_large` /
+`413 package_limit_exceeded` when exceeded). Errors: `400 invalid_json` /
+`invalid_package` / `invalid_target`, `401 unauthorized`, `403 forbidden`,
+`404 case_not_found`, `409 case_exists`.
+
+### Idempotency and case attachment
+
+- Without a target, the package `case_key` (`MAL-<sha256[:16]>`) becomes the
+  Forensis case key. Replaying the same package bytes returns `200` with
+  `idempotent: true` and the stored artifact/job/finding counts; no rows or
+  files are duplicated. The same `case_key` with different package bytes returns
+  `409 case_exists`.
+- `?case_id=<id>` or `?case_key=<key>` (CLI `--case-id` / `--case-key`) attaches
+  the package to an existing triage/workspace case. Findings are deduplicated by
+  `event_ref` (`malware_package:<sha256>`, `ttp:<id>`, `yara:<rule>`) and rule
+  drafts by `(rule_engine, rule_id)`; a second package can add new findings and
+  drafts to the same case without duplicating existing ones.
+
+### Imported records
+
+| Package content | Forensis record |
+| --- | --- |
+| Raw package bytes | `Artifact` (`malware_package`, SHA-256) |
+| `report_markdown` | `Artifact` (`malware_report`, `.md`, SHA-256) |
+| Rendered case report | `Artifact` (`case_report`, `.md`, SHA-256) |
+| Ingest | `AnalysisJob` (`job_type: "malware_package"`, succeeded) + `TimelineEvent` `malware.package.ingested` + audit `malware_package.ingest` |
+| `sample` + `summary` | `Finding` (`source_type: "malware_package"`, category `malware`, event_ref `malware_package:<sha256>`, severity `summary.severity`, remediation from recommendations) |
+| `ttps[]` | `Finding` per technique (event_ref `ttp:<id>`, severity from the package technique severity / ATT&CK tactic fallback) |
+| `yara_matches[]` | `Finding` per match (event_ref `yara:<rule>`, severity from `meta.severity`, default `high`) |
+| `yara_drafts[]`, `sigma_drafts[]` | `RuleDraft` rows (`rule_engine` `yara`/`sigma`, content, level, validation status, linked finding); stored separately from `RuleMatch` so a draft is not reported as a detection hit |
+| `iocs[]`, `ttps[]`, summary | Case metadata (`malware_package`) plus IOC/TTP/YARA/rule-draft timeline events and a linked finding for each TTP/YARA entry |
+
+Imported findings start in `open` and are triaged through the existing lifecycle
+(`PATCH /api/v1/findings/<id>`, bulk triage, due date/SLA), appear in the case
+workspace (`GET /api/v1/cases/<id>` includes `rule_drafts` and
+`links.rule_drafts` / `links.report`), the timeline, the evidence manifest and
+the `security-findings` v0.1 export. Rule drafts are readable through
+`GET /api/v1/cases/<id>/rule-drafts` and embedded in
+`GET /api/v1/cases/<id>/report`.
+
+### Response and report
+
+Response `201` (fresh ingest) or `200` (idempotent replay) includes `case`,
+`package`, `artifact`, `report`, `case_report`, `job`, `findings` counts,
+`rule_drafts` counts, `timeline_events`, `evidence` hashes, `input_sha256` and
+`links` (case, timeline, evidence, rule drafts, report, export). The fresh
+ingest also returns `report_markdown`, the rendered DFIR case report
+(executive summary, sample/hashes, findings + triage state, ATT&CK techniques,
+IOCs, YARA matches, rule drafts with full content, timeline, chain-of-custody
+with integrity status, recommendations, limitations). The same report is stored
+as the `case_report` artifact and can be re-rendered at any time with
+`GET /api/v1/cases/<id>/report`.
+
+The end-to-end walkthrough, full contract table, mapping, error matrix and
+limitations are documented in [docs/malware-pipeline.md](docs/malware-pipeline.md).
+The committed round-trip fixture is `tests/fixtures/malware_package_flare.json`
+(the FLARE VM example package) and is exercised by
+`tests/test_malware_package_ingest.py`.
+
 ## Production Profile (Optional)
 
 Enable optional production-oriented stack components:
@@ -1136,7 +1240,8 @@ Forensis/
 │   │   ├── finding_triage_service.py
 │   │   ├── velociraptor_ingest.py
 │   │   ├── velociraptor_live.py
-│   │   └── threatdock_handoff.py
+│   │   ├── threatdock_handoff.py
+│   │   └── malware_package_ingest.py
 │   └── integrations/
 │       └── elk_loki.py
 ├── forensis_core/          # optional Rust PCAP engine (PyO3 + maturin)
@@ -1145,6 +1250,8 @@ Forensis/
 ├── deploy/
 │   ├── clickhouse/
 │   └── k8s/
+├── docs/
+│   └── malware-pipeline.md
 ├── .github/workflows/ci.yml
 ├── templates/
 ├── static/
@@ -1156,6 +1263,7 @@ Forensis/
 ├── scripts/
 │   ├── check_migration_drift.py
 │   ├── export_case.py
+│   ├── ingest_malware_package.py
 │   ├── ingest_velociraptor.py
 │   ├── migrate_sqlite_to_postgres.py
 │   ├── rule_qa.py

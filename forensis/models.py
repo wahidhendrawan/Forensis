@@ -326,6 +326,53 @@ class RuleMatch(JsonTextMixin, db.Model):
         self.match_json = self._dumps(value)
 
 
+class RuleDraft(JsonTextMixin, db.Model):
+    """Analyst-facing detection rule draft attached to a case.
+
+    Malware analysis packages arrive with proposed YARA and Sigma rules. They
+    are stored separately from ``RuleMatch`` (which records matches of rules
+    that already ran) so a draft can be reviewed, validated and exported without
+    being reported as a detection hit.
+    """
+
+    __tablename__ = "rule_draft"
+
+    id = db.Column(db.Integer, primary_key=True)
+    tenant_id = db.Column(db.String(64), nullable=False, default=DEFAULT_TENANT_ID, server_default=DEFAULT_TENANT_ID, index=True)
+    case_id = db.Column(db.Integer, db.ForeignKey("dfir_case.id"), nullable=True, index=True)
+    analysis_job_id = db.Column(db.Integer, db.ForeignKey("analysis_job.id"), nullable=True, index=True)
+    finding_id = db.Column(db.Integer, db.ForeignKey("finding.id"), nullable=True, index=True)
+    rule_engine = db.Column(db.String(32), nullable=False, default="sigma", index=True)
+    rule_id = db.Column(db.String(255), nullable=True, index=True)
+    rule_name = db.Column(db.String(255), nullable=False)
+    description = db.Column(db.Text, nullable=True)
+    rule_content = db.Column(db.Text, nullable=False)
+    level = db.Column(db.String(32), nullable=True)
+    tags_json = db.Column(db.Text, nullable=True)
+    metadata_json = db.Column(db.Text, nullable=True)
+    validation_status = db.Column(db.String(32), nullable=False, default="not_checked", server_default="not_checked")
+    validation_error = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
+
+    case = db.relationship("Case", backref="rule_drafts")
+    job = db.relationship("AnalysisJob", backref="rule_drafts")
+    finding = db.relationship("Finding", backref="rule_drafts")
+
+    def get_tags(self):
+        value = self._loads(self.tags_json, [])
+        return value if isinstance(value, list) else []
+
+    def set_tags(self, value):
+        self.tags_json = self._dumps(list(value or []))
+
+    def get_metadata(self):
+        return self._loads(self.metadata_json, {})
+
+    def set_metadata(self, value):
+        self.metadata_json = self._dumps(value or {})
+
+
 class TimelineEvent(JsonTextMixin, db.Model):
     __tablename__ = "timeline_event"
 
