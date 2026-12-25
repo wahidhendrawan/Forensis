@@ -31,6 +31,7 @@ from forensis.models import (
     Artifact,
     Case,
     Finding,
+    RuleDraft,
     RuleMatch,
     TimelineEvent,
     User,
@@ -1431,6 +1432,11 @@ def build_case_detail(case: Case) -> Dict[str, Any]:
         .order_by(RuleMatch.created_at.asc(), RuleMatch.id.asc())
         .all()
     )
+    rule_drafts = (
+        RuleDraft.query.filter_by(case_id=case.id)
+        .order_by(RuleDraft.rule_engine.asc(), RuleDraft.created_at.asc(), RuleDraft.id.asc())
+        .all()
+    )
     usernames = _username_map(
         [case.owner_user_id]
         + [artifact.uploaded_by_user_id for artifact in artifacts]
@@ -1483,5 +1489,19 @@ def build_case_detail(case: Case) -> Dict[str, Any]:
                 "job_id": rule_match.analysis_job_id,
             }
             for rule_match in rule_matches
+        ],
+        "rule_drafts": [
+            {
+                "id": draft.id,
+                "rule_engine": draft.rule_engine,
+                "rule_id": draft.rule_id,
+                "rule_name": draft.rule_name,
+                "level": draft.level,
+                "validation_status": draft.validation_status,
+                "finding_id": draft.finding_id,
+                "job_id": draft.analysis_job_id,
+                "created_at": to_rfc3339(draft.created_at),
+            }
+            for draft in rule_drafts
         ],
     }

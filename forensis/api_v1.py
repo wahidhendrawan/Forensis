@@ -13,7 +13,7 @@ from sqlalchemy import case, func, or_
 from forensis import login_throttle
 from forensis.analyzers.correlation_engine import correlate_recent_analyses
 from forensis.audit import audit_log
-from forensis.models import AnalysisHistory, AnalysisJob, Case, Finding, User, db
+from forensis.models import AnalysisHistory, AnalysisJob, Case, Finding, RuleDraft, User, db
 from forensis.services.analytics_service import clickhouse_overview, history_overview_fallback
 from forensis.services.case_investigation_service import (
     build_case_detail,
@@ -34,6 +34,13 @@ from forensis.services.finding_triage_service import (
     parse_bulk_triage_payload,
     record_triage_audit,
     sla_summary,
+)
+from forensis.services.malware_package_ingest import (
+    MAX_PACKAGE_BYTES,
+    PackageIngestError,
+    build_case_report_markdown,
+    ingest_malware_package,
+    rule_drafts_for_case,
 )
 from forensis.services.threatdock_handoff import (
     HandoffConflictError,
@@ -236,6 +243,26 @@ def _handoff_config():
     return str(token or "").strip(), (str(tenant or "").strip() or "default"), str(owner or "").strip()
 
 
+def _malware_package_config():
+    """Return ``(token, tenant_id, owner_username)`` for the package receiver."""
+    token = (
+        current_app.config.get("FORENSIS_MALWARE_PACKAGE_TOKEN")
+        if current_app.config.get("FORENSIS_MALWARE_PACKAGE_TOKEN") is not None
+        else os.getenv("FORENSIS_MALWARE_PACKAGE_TOKEN", "")
+    )
+    tenant = (
+        current_app.config.get("FORENSIS_MALWARE_PACKAGE_TENANT_ID")
+        if current_app.config.get("FORENSIS_MALWARE_PACKAGE_TENANT_ID") is not None
+        else os.getenv("FORENSIS_MALWARE_PACKAGE_TENANT_ID", "")
+    )
+    owner = (
+        current_app.config.get("FORENSIS_MALWARE_PACKAGE_OWNER")
+        if current_app.config.get("FORENSIS_MALWARE_PACKAGE_OWNER") is not None
+        else os.getenv("FORENSIS_MALWARE_PACKAGE_OWNER", "")
+    )
+    return str(token or "").strip(), (str(tenant or "").strip() or "default"), str(owner or "").strip()
+
+
 def _bearer_token():
     header = (request.headers.get("Authorization") or "").strip()
     parts = header.split(None, 1)
@@ -395,6 +422,8 @@ def case_detail(case_id):
         "timeline": url_for("api_v1.case_timeline", case_id=case.id),
         "evidence": url_for("api_v1.case_evidence", case_id=case.id),
         "findings": url_for("api_v1.findings", case_id=case.id),
+        "rule_drafts": url_for("api_v1.case_rule_drafts", case_id=case.id),
+        "report": url_for("api_v1.case_report", case_id=case.id),
         "export_security_findings": url_for(
             "api_v1.case_export_security_findings", case_id=case.id
         ),
@@ -992,6 +1021,194 @@ def threatdock_handoff():
         ),
     }
     return jsonify(result), 201
+
+
+# ---------------------------------------------------------------------------
+# Malware analysis package receiver (flare-vm-mcp -> Forensis)
+# ---------------------------------------------------------------------------
+
+
+@api.route("/integrations/malware-package/ingest", methods=["POST"])
+def malware_package_ingest():
+    """Receive a ``malware.analysis.package`` v1.0 from the FLARE VM pipeline.
+
+    Authentication is either a shared bearer token (``FORENSIS_MALWARE_PACKAGE_TOKEN``,
+    for the automated pipeline) or an authenticated editor/admin session (for a
+    manual upload through the UI/API). When the token is configured, bearer
+    authentication is required for this route.
+    """
+    token, tenant_id, owner_username = _malware_package_config()
+    supplied = _bearer_token()
+    actor = None
+    actor_user_id = None
+    actor_sub = None
+    actor_email = None
+    owner_user_id = None
+    if token:
+        if not supplied or not hmac.compare_digest(supplied, token):
+            audit_log(
+                "malware_package.auth_failed",
+                "failed",
+                actor_sub="flare-vm-mcp",
+                tenant_id=tenant_id,
+                resource_type="malware_package",
+                metadata={"reason": "missing_token" if not supplied else "invalid_token"},
+            )
+            return jsonify({"error": "unauthorized"}), 401
+        actor_sub = "flare-vm-mcp"
+        if owner_username:
+            owner = User.query.filter_by(username=owner_username, tenant_id=tenant_id).first()
+            if owner is None:
+                return jsonify(
+                    {
+                        "error": "package_owner_not_found",
+                        "detail": "FORENSIS_MALWARE_PACKAGE_OWNER does not match a user in the package tenant.",
+                    }
+                ), 503
+            owner_user_id = owner.id
+            actor_user_id = owner.id
+            actor_email = owner.email
+    else:
+        if not current_user.is_authenticated:
+            return jsonify({"error": "unauthorized"}), 401
+        if not current_user.has_role("editor", "admin"):
+            return jsonify({"error": "forbidden"}), 403
+        tenant_id = current_user.tenant_id
+        actor = current_user
+        actor_user_id = current_user.id
+        actor_sub = current_user.username
+        actor_email = getattr(current_user, "email", None)
+
+    content_length = request.content_length
+    if content_length and content_length > MAX_PACKAGE_BYTES:
+        return jsonify(
+            {
+                "error": "payload_too_large",
+                "detail": "Malware package payload exceeds the 2 MiB limit",
+            }
+        ), 413
+    raw = request.get_data(cache=False)
+    if len(raw) > MAX_PACKAGE_BYTES:
+        return jsonify(
+            {
+                "error": "payload_too_large",
+                "detail": "Malware package payload exceeds the 2 MiB limit",
+            }
+        ), 413
+    if not raw.strip():
+        return jsonify({"error": "invalid_json", "detail": "Request body is empty"}), 400
+
+    case_id = (request.args.get("case_id") or "").strip() or None
+    target_case_key = (request.args.get("case_key") or "").strip() or None
+    if case_id and target_case_key:
+        return jsonify({"error": "invalid_target", "detail": "Use either case_id or case_key, not both"}), 400
+    if case_id and not case_id.isdigit():
+        return jsonify({"error": "invalid_target", "detail": "case_id must be an integer"}), 400
+    if target_case_key and len(target_case_key) > 64:
+        return jsonify({"error": "invalid_target", "detail": "case_key must be at most 64 characters"}), 400
+
+    try:
+        result = ingest_malware_package(
+            raw,
+            tenant_id=tenant_id,
+            actor=actor,
+            actor_user_id=actor_user_id or owner_user_id,
+            actor_sub=actor_sub,
+            actor_email=actor_email,
+            case_id=int(case_id) if case_id else None,
+            target_case_key=target_case_key,
+            upload_dir=current_app.config.get("UPLOAD_FOLDER"),
+            source="api",
+        )
+    except PackageIngestError as exc:
+        return jsonify({"error": exc.code, "details": exc.details}), exc.status_code
+
+    target_id = result["case"]["id"]
+    result["case_key"] = result["case"]["case_key"]
+    result["links"] = {
+        "case": url_for("api_v1.case_detail", case_id=target_id),
+        "timeline": url_for("api_v1.case_timeline", case_id=target_id),
+        "evidence": url_for("api_v1.case_evidence", case_id=target_id),
+        "rule_drafts": url_for("api_v1.case_rule_drafts", case_id=target_id),
+        "report": url_for("api_v1.case_report", case_id=target_id),
+        "export_security_findings": url_for(
+            "api_v1.case_export_security_findings", case_id=target_id
+        ),
+    }
+    return jsonify(result), (200 if result.get("idempotent") else 201)
+
+
+@api.route("/cases/<int:case_id>/rule-drafts")
+@login_required
+def case_rule_drafts(case_id):
+    """List YARA/Sigma rule drafts stored for a case (content included)."""
+    case, error = _accessible_case(case_id)
+    if error:
+        return error
+    drafts = rule_drafts_for_case(case.id)
+    audit_log(
+        "case.rule_drafts.view",
+        "succeeded",
+        resource_type="case",
+        resource_id=case.case_key,
+        metadata={"rule_drafts": len(drafts)},
+    )
+    return jsonify(
+        {
+            "case": case_summary(case),
+            "count": len(drafts),
+            "rule_drafts": drafts,
+            "links": {
+                "case": url_for("api_v1.case_detail", case_id=case.id),
+                "report": url_for("api_v1.case_report", case_id=case.id),
+            },
+        }
+    )
+
+
+@api.route("/cases/<int:case_id>/report")
+@login_required
+def case_report(case_id):
+    """Render the DFIR case report as Markdown (JSON payload or .md download)."""
+    case, error = _accessible_case(case_id)
+    if error:
+        return error
+    markdown = build_case_report_markdown(case)
+    wants_markdown = (request.args.get("format") or "").strip().lower() in ("md", "markdown") or (
+        "text/markdown" in (request.headers.get("Accept") or "")
+    )
+    audit_log(
+        "case.report.view",
+        "succeeded",
+        resource_type="case",
+        resource_id=case.case_key,
+        metadata={"format": "markdown" if wants_markdown else "json"},
+    )
+    if wants_markdown:
+        safe_key = re.sub(r"[^A-Za-z0-9._-]+", "-", str(case.case_key or f"case-{case.id}")).strip("-")
+        response = make_response(markdown)
+        response.headers["Content-Type"] = "text/markdown; charset=utf-8"
+        response.headers["Content-Disposition"] = f'attachment; filename="{safe_key or f"case-{case.id}"}-report.md"'
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    return jsonify(
+        {
+            "case": case_summary(case),
+            "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "format": "markdown",
+            "markdown": markdown,
+            "links": {
+                "case": url_for("api_v1.case_detail", case_id=case.id),
+                "timeline": url_for("api_v1.case_timeline", case_id=case.id),
+                "evidence": url_for("api_v1.case_evidence", case_id=case.id),
+                "rule_drafts": url_for("api_v1.case_rule_drafts", case_id=case.id),
+                "report_markdown": url_for("api_v1.case_report", case_id=case.id, format="markdown"),
+                "export_security_findings": url_for(
+                    "api_v1.case_export_security_findings", case_id=case.id
+                ),
+            },
+        }
+    )
 
 
 @api.route("/dashboard")

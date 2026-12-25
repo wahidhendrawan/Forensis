@@ -55,6 +55,7 @@ from forensis.models import (
     Artifact,
     AnalysisJob,
     Finding,
+    RuleDraft,
     RuleMatch,
     TimelineEvent,
 )
@@ -289,6 +290,7 @@ RUNTIME_INDEX_STATEMENTS = [
 ]
 
 ANALYSIS_PURGE_TABLES = (
+    "rule_draft",
     "rule_match",
     "finding",
     "timeline_event",
@@ -321,7 +323,7 @@ def _purge_analysis_data(tenant_id=None):
             db.session.commit()
             return
 
-    for model in (RuleMatch, Finding, TimelineEvent, AnalysisJob, AnalysisHistory):
+    for model in (RuleDraft, RuleMatch, Finding, TimelineEvent, AnalysisJob, AnalysisHistory):
         query = model.query
         if tenant_id is not None:
             query = query.filter(model.tenant_id == tenant_id)
@@ -343,7 +345,7 @@ def _delete_history_dependencies(history_id: int, tenant_id=None):
         findings_query = findings_query.filter(Finding.tenant_id == tenant_id)
     finding_ids = [row[0] for row in findings_query.all()]
 
-    for model in (RuleMatch, Finding, TimelineEvent):
+    for model in (RuleDraft, RuleMatch, Finding, TimelineEvent):
         query = model.query.filter(model.analysis_job_id.in_(job_ids))
         if tenant_id is not None:
             query = query.filter(model.tenant_id == tenant_id)
